@@ -1,0 +1,168 @@
+# DuckDB storage --------------------------------------------------------------
+
+openSimulationDatabase <- function(path, overwrite) {
+	if (file.exists(path)) {
+		if (!overwrite) {
+			stop("Database already exists: ", path, call. = FALSE)
+		}
+		file.remove(path)
+	}
+	connection <- DBI::dbConnect(
+		drv = duckdb::duckdb(),
+		dbdir = path,
+		read_only = FALSE
+	)
+	for (schema in c("metadata", "analysis", "truth", "diagnostics")) {
+		DBI::dbExecute(
+			conn = connection,
+			statement = paste0("CREATE SCHEMA IF NOT EXISTS ", schema)
+		)
+	}
+	connection
+}
+
+closeSimulationDatabase <- function(connection) {
+	DBI::dbDisconnect(conn = connection, shutdown = TRUE)
+}
+
+writeRunMetadata <- function(
+	connection,
+	runId,
+	configuration,
+	configurationText,
+	configurationHash
+) {
+	run <- tibble::tibble(
+		run_id = runId,
+		created_at = as.character(Sys.time()),
+		dgp_name = configuration$dgp_name,
+		dgp_version = configuration$dgp_version,
+		base_seed = as.numeric(configuration$run$base_seed),
+		configuration_yaml = configurationText,
+		configuration_sha256 = configurationHash,
+		simulator_version = "0.1.0"
+	)
+	writeTable(
+		connection = connection,
+		schema = "metadata",
+		table = "run",
+		data = run
+	)
+}
+
+writePopulationMetadata <- function(
+	connection,
+	runId,
+	populationId,
+	split,
+	replicateId,
+	seed,
+	nRequested,
+	nGenerated
+) {
+	population <- tibble::tibble(
+		population_id = populationId,
+		run_id = runId,
+		split = split,
+		replicate_id = as.integer(replicateId),
+		seed = as.numeric(seed),
+		n_requested = as.numeric(nRequested),
+		n_generated = as.numeric(nGenerated),
+		created_at = as.character(Sys.time())
+	)
+	writeTable(
+		connection = connection,
+		schema = "metadata",
+		table = "population",
+		data = population
+	)
+}
+
+writePopulation <- function(
+	connection,
+	population,
+	populationId,
+	storeDiagnostics
+) {
+	person <- tibble::tibble(
+		population_id = populationId,
+		person_id = seq_len(nrow(population$core))
+	)
+	core <- cbind(person, population$core)
+	nuisance <- cbind(person, population$nuisance)
+	factual <- cbind(person, population$factual)
+	truth <- cbind(person, population$truth)
+	writeTable(connection = connection, schema = "analysis", table = "core", data = core)
+	writeTable(
+		connection = connection,
+		schema = "analysis",
+		table = "nuisance",
+		data = nuisance
+	)
+	writeTable(
+		connection = connection,
+		schema = "analysis",
+		table = "factual",
+		data = factual
+	)
+	writeTable(connection = connection, schema = "truth", table = "effects", data = truth)
+	if (storeDiagnostics) {
+		diagnostics <- cbind(person, population$internal)
+		writeTable(
+			connection = connection,
+			schema = "diagnostics",
+			table = "internal_person",
+			data = diagnostics
+		)
+	}
+}
+
+writeCalibrationMetrics <- function(connection, metrics) {
+	writeTable(
+		connection = connection,
+		schema = "diagnostics",
+		table = "calibration_metric",
+		data = metrics
+	)
+}
+
+writeTable <- function(connection, schema, table, data) {
+	tableExists <- DBI::dbGetQuery(
+		conn = connection,
+		statement = paste(
+			"SELECT COUNT(*) AS table_count",
+			"FROM information_schema.tables",
+			"WHERE table_schema = ? AND table_name = ?"
+		),
+		params = list(schema, table)
+	)$table_count[1] > 0
+	DBI::dbWriteTable(
+		conn = connection,
+		name = DBI::Id(schema = schema, table = table),
+		value = data,
+		append = tableExists
+	)
+}
+
+createAnalysisViews <- function(connection) {
+	DBI::dbExecute(
+		conn = connection,
+		statement = paste(
+			"CREATE OR REPLACE VIEW analysis.core_dataset AS",
+			"SELECT core.*, factual.treatment, factual.outcome_hhf_365d",
+			"FROM analysis.core AS core",
+			"INNER JOIN analysis.factual AS factual",
+			"USING (population_id, person_id)"
+		)
+	)
+	DBI::dbExecute(
+		conn = connection,
+		statement = paste(
+			"CREATE OR REPLACE VIEW analysis.augmented_dataset AS",
+			"SELECT core_dataset.*, nuisance.* EXCLUDE (population_id, person_id)",
+			"FROM analysis.core_dataset AS core_dataset",
+			"INNER JOIN analysis.nuisance AS nuisance",
+			"USING (population_id, person_id)"
+		)
+	)
+}

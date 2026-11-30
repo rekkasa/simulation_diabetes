@@ -1,0 +1,240 @@
+---
+title: "Primary DGP Pilot Diagnostics"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    code-fold: false
+execute:
+  echo: false
+  warning: false
+  message: false
+params:
+  diagnostics_path: null
+---
+
+```{r}
+required_sections <- c(
+  "metadata",
+  "calibration",
+  "coreSummary",
+  "liabilityCorrelation",
+  "hingeActivation",
+  "propensityByTreatment",
+  "propensitySummary",
+  "propensityByTreatmentSummary",
+  "riskByPriorHf",
+  "treatmentOutcomeSummary",
+  "structuralInvariants",
+  "nuisanceSummary",
+  "nuisanceAssociations"
+)
+
+if (is.null(params$diagnostics_path) || !file.exists(params$diagnostics_path)) {
+  stop("A readable diagnostics_path parameter is required.")
+}
+
+diagnostics <- readRDS(params$diagnostics_path)
+missing_sections <- setdiff(required_sections, names(diagnostics))
+if (length(missing_sections) > 0) {
+  stop("Diagnostics input is missing required sections.")
+}
+
+pass_count <- sum(diagnostics$calibration$passes_target)
+fail_count <- nrow(diagnostics$calibration) - pass_count
+```
+
+## Run Metadata
+
+```{r}
+knitr::kable(diagnostics$metadata)
+```
+
+## Calibration Targets
+
+The pilot has `r pass_count` passing target(s) and `r fail_count` failing
+target(s). Calibration failures identify provisional parameter values requiring
+revision; they do not by themselves indicate a software error.
+
+```{r}
+knitr::kable(diagnostics$calibration)
+```
+
+## Observed Baseline Population
+
+```{r}
+knitr::kable(diagnostics$coreSummary, digits = 3)
+```
+
+```{r}
+knitr::kable(diagnostics$treatmentOutcomeSummary, digits = 3)
+```
+
+## Liability Structure
+
+Liabilities are private simulation devices. They are displayed here only to
+verify the configured correlation structure and are never learner inputs.
+
+```{r}
+liability_plot <- ggplot2::ggplot(
+  data = diagnostics$liabilityCorrelation,
+  mapping = ggplot2::aes(
+    x = first_liability,
+    y = second_liability,
+    fill = correlation
+  )
+) +
+  ggplot2::geom_tile() +
+  ggplot2::geom_text(
+    mapping = ggplot2::aes(label = sprintf("%.2f", correlation)),
+    color = "white"
+  ) +
+  ggplot2::scale_fill_gradient2(
+    low = "#2166ac",
+    mid = "#f7f7f7",
+    high = "#b2182b",
+    midpoint = 0,
+    limits = c(-1, 1)
+  ) +
+  ggplot2::labs(x = NULL, y = NULL, fill = "Correlation") +
+  ggplot2::theme_minimal()
+
+liability_plot
+```
+
+## Nonlinear Terms
+
+```{r}
+knitr::kable(diagnostics$hingeActivation, digits = 3)
+```
+
+```{r}
+hinge_plot <- ggplot2::ggplot(
+  data = diagnostics$hingeActivation,
+  mapping = ggplot2::aes(x = hinge, y = activation_rate)
+) +
+  ggplot2::geom_col(fill = "#315a8a") +
+  ggplot2::scale_y_continuous(labels = scales::label_percent()) +
+  ggplot2::labs(x = NULL, y = "Activation rate") +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 30, hjust = 1))
+
+hinge_plot
+```
+
+## Treatment Assignment and Overlap
+
+```{r}
+knitr::kable(diagnostics$propensitySummary, digits = 3)
+```
+
+```{r}
+knitr::kable(diagnostics$propensityByTreatmentSummary, digits = 3)
+```
+
+The factual treatment groups should have shifted true-propensity distributions.
+The concern is insufficient shared support, not identical density curves.
+
+```{r}
+propensityPlotData <- diagnostics$propensityByTreatment |>
+	dplyr::mutate(
+		factualTreatment = factor(
+			x = treatment,
+			levels = c(0L, 1L),
+			labels = c("Comparator (A = 0)", "Empagliflozin (A = 1)")
+		)
+	)
+
+propensityPlot <- ggplot2::ggplot(
+  data = propensityPlotData,
+  mapping = ggplot2::aes(
+    x = true_propensity,
+    color = factualTreatment,
+    fill = factualTreatment
+  )
+) +
+  ggplot2::geom_density(alpha = 0.20, linewidth = 0.8) +
+  ggplot2::scale_color_manual(
+    name = "Factual treatment",
+    values = c("#2166ac", "#b2182b")
+  ) +
+  ggplot2::scale_fill_manual(
+    name = "Factual treatment",
+    values = c("#2166ac", "#b2182b")
+  ) +
+  ggplot2::coord_cartesian(xlim = c(0, 1)) +
+  ggplot2::labs(x = "True propensity", y = "Density") +
+  ggplot2::theme_minimal()
+
+propensityPlot
+```
+
+## Counterfactual Risks and Benefit
+
+```{r}
+knitr::kable(diagnostics$riskByPriorHf, digits = 4)
+```
+
+```{r}
+risk_long <- rbind(
+  data.frame(
+    prior_hf = diagnostics$riskByPriorHf$prior_hf,
+    quantity = "Comparator risk p0",
+    value = diagnostics$riskByPriorHf$mean_p0
+  ),
+  data.frame(
+    prior_hf = diagnostics$riskByPriorHf$prior_hf,
+    quantity = "Empagliflozin risk p1",
+    value = diagnostics$riskByPriorHf$mean_p1
+  ),
+  data.frame(
+    prior_hf = diagnostics$riskByPriorHf$prior_hf,
+    quantity = "True CATE",
+    value = diagnostics$riskByPriorHf$mean_true_cate
+  )
+)
+
+risk_plot <- ggplot2::ggplot(
+  data = risk_long,
+  mapping = ggplot2::aes(
+    x = factor(prior_hf),
+    y = value,
+    fill = quantity
+  )
+) +
+  ggplot2::geom_col(position = "dodge") +
+  ggplot2::labs(x = "Prior HF", y = "Mean value", fill = NULL) +
+  ggplot2::theme_minimal()
+
+risk_plot
+```
+
+## Structural Invariants
+
+All violation counts must be zero. A nonzero count is a simulation defect, not
+a calibration issue.
+
+```{r}
+knitr::kable(diagnostics$structuralInvariants)
+```
+
+## Nuisance Features
+
+```{r}
+knitr::kable(diagnostics$nuisanceSummary, digits = 3)
+```
+
+```{r}
+knitr::kable(diagnostics$nuisanceAssociations, digits = 3)
+```
+
+These marginal nuisance-feature associations are descriptive. The DGP defines
+conditional irrelevance given the complete core baseline state; it does not
+require marginal independence from treatment or factual outcome.
+
+## Interpretation
+
+The pilot is suitable for configured training and test generation only when all
+structural invariants hold and the calibration targets are acceptable for the
+study objective. This report contains private truth and internal diagnostics and
+must not be supplied to learner code.
