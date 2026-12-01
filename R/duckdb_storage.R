@@ -84,7 +84,8 @@ writePopulation <- function(
 	populationId,
 	storeDiagnostics,
 	eventSeed = 100001L,
-	indexDate = "2025-01-01"
+	indexDate = "2025-01-01",
+	writeEventLedger = TRUE
 ) {
 	person <- tibble::tibble(
 		population_id = populationId,
@@ -94,12 +95,6 @@ writePopulation <- function(
 	nuisance <- cbind(person, population$nuisance)
 	factual <- cbind(person, population$factual)
 	truth <- cbind(person, population$truth)
-	eventLedger <- buildEventLedger(
-		population = population,
-		populationId = populationId,
-		eventSeed = eventSeed,
-		indexDate = indexDate
-	)
 	writeTable(connection = connection, schema = "analysis", table = "core", data = core)
 	writeTable(
 		connection = connection,
@@ -114,12 +109,20 @@ writePopulation <- function(
 		data = factual
 	)
 	writeTable(connection = connection, schema = "truth", table = "effects", data = truth)
-	writeTable(
-		connection = connection,
-		schema = "analysis",
-		table = "event_ledger",
-		data = eventLedger
-	)
+	if (writeEventLedger) {
+		eventLedger <- buildEventLedger(
+			population = population,
+			populationId = populationId,
+			eventSeed = eventSeed,
+			indexDate = indexDate
+		)
+		writeTable(
+			connection = connection,
+			schema = "analysis",
+			table = "event_ledger",
+			data = eventLedger
+		)
+	}
 	if (storeDiagnostics) {
 		diagnostics <- cbind(person, population$internal)
 		writeTable(

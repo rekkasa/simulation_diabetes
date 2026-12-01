@@ -12,7 +12,7 @@ createLedgerEvent <- function(
 	valueAsNumber = NA_real_,
 	valueConceptKey = NA_character_
 ) {
-	tibble::tibble(
+	list(
 		population_id = populationId,
 		person_id = as.integer(personId),
 		event_key = eventKey,
@@ -44,13 +44,7 @@ buildPersonEventLedger <- function(
 	eventSeed,
 	indexDate
 ) {
-	personSeed <- as.integer((eventSeed + personId * 7919L) %% .Machine$integer.max)
-	if (personSeed == 0L) {
-		personSeed <- 1L
-	}
-	withr::with_seed(
-		seed = personSeed,
-		code = {
+	makeEvents <- function() {
 			events <- list()
 			sequence <- 0L
 			addEvent <- function(
@@ -285,28 +279,38 @@ buildPersonEventLedger <- function(
 					visitKey = visitKey
 				)
 			}
-			dplyr::bind_rows(events)
-		}
-	)
+		events
+	}
+	if (is.null(eventSeed)) {
+		return(makeEvents())
+	}
+	personSeed <- as.integer((eventSeed + personId * 7919L) %% .Machine$integer.max)
+	if (personSeed == 0L) {
+		personSeed <- 1L
+	}
+	withr::with_seed(seed = personSeed, code = makeEvents())
 }
 
 buildEventLedger <- function(population, populationId, eventSeed, indexDate) {
 	indexDate <- as.Date(indexDate)
 	personIndexes <- seq_len(nrow(population$core))
-	events <- lapply(
-		X = personIndexes,
-		FUN = function(index) {
-			buildPersonEventLedger(
-				core = population$core[index, ],
-				nuisance = population$nuisance[index, ],
-				factual = population$factual[index, ],
-				priorHhfEventTimes = population$priorHhfEventTimes[[index]],
-				populationId = populationId,
-				personId = index,
-				eventSeed = eventSeed,
-				indexDate = indexDate
-			)
-		}
+	events <- withr::with_seed(
+		seed = eventSeed,
+		code = lapply(
+			X = personIndexes,
+			FUN = function(index) {
+				buildPersonEventLedger(
+					core = population$core[index, ],
+					nuisance = population$nuisance[index, ],
+					factual = population$factual[index, ],
+					priorHhfEventTimes = population$priorHhfEventTimes[[index]],
+					populationId = populationId,
+					personId = index,
+					eventSeed = NULL,
+					indexDate = indexDate
+				)
+			}
+		)
 	)
-	dplyr::bind_rows(events)
+	dplyr::bind_rows(unlist(events, recursive = FALSE))
 }

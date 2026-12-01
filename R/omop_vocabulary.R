@@ -41,7 +41,25 @@ normalizeVocabularyDate <- function(values) {
 	as.Date(as.character(values), format = "%Y%m%d")
 }
 
-writeVocabularySubset <- function(connection, mapping, vocabularyDirectory) {
+getVocabularyCachePath <- function(vocabularyDirectory) {
+	file.path(vocabularyDirectory, "study_vocabulary_subset.rds")
+}
+
+readCachedVocabularySubset <- function(mapping, vocabularyDirectory) {
+	cachePath <- getVocabularyCachePath(vocabularyDirectory = vocabularyDirectory)
+	if (!file.exists(cachePath)) {
+		return(NULL)
+	}
+	cache <- readRDS(file = cachePath)
+	conceptIds <- getMappingConceptIds(mapping = mapping)
+	if (!identical(cache$subsetVersion, mapping$vocabulary$subset_version) ||
+		!identical(cache$conceptIds, conceptIds)) {
+		return(NULL)
+	}
+	cache$subset
+}
+
+buildVocabularySubset <- function(connection, mapping, vocabularyDirectory) {
 	conceptIds <- getMappingConceptIds(mapping = mapping)
 	concepts <- readVocabularyConcepts(
 		connection = connection,
@@ -51,13 +69,6 @@ writeVocabularySubset <- function(connection, mapping, vocabularyDirectory) {
 	concepts$valid_start_date <- normalizeVocabularyDate(values = concepts$valid_start_date)
 	concepts$valid_end_date <- normalizeVocabularyDate(values = concepts$valid_end_date)
 	validateMappingConcepts(mapping = mapping, concepts = concepts)
-	DBI::dbWriteTable(
-		conn = connection,
-		name = DBI::Id(schema = "cdm", table = "concept"),
-		value = concepts,
-		append = TRUE
-	)
-
 	vocabulary <- readVocabularyTable(
 		connection = connection,
 		vocabularyDirectory = vocabularyDirectory,
@@ -73,31 +84,69 @@ writeVocabularySubset <- function(connection, mapping, vocabularyDirectory) {
 		vocabularyDirectory = vocabularyDirectory,
 		tableName = "concept_class"
 	)
+	list(
+		concept = concepts,
+		vocabulary = vocabulary[
+			vocabulary$vocabulary_id %in% unique(concepts$vocabulary_id),
+			,
+			drop = FALSE
+		],
+		domain = domain[domain$domain_id %in% unique(concepts$domain_id), , drop = FALSE],
+		conceptClass = conceptClass[
+			conceptClass$concept_class_id %in% unique(concepts$concept_class_id),
+			,
+			drop = FALSE
+		]
+	)
+}
+
+writeVocabularySubset <- function(connection, mapping, vocabularyDirectory) {
+	subset <- readCachedVocabularySubset(
+		mapping = mapping,
+		vocabularyDirectory = vocabularyDirectory
+	)
+	if (is.null(subset)) {
+		subset <- buildVocabularySubset(
+			connection = connection,
+			mapping = mapping,
+			vocabularyDirectory = vocabularyDirectory
+		)
+		saveRDS(
+			object = list(
+				subsetVersion = mapping$vocabulary$subset_version,
+				conceptIds = getMappingConceptIds(mapping = mapping),
+				subset = subset
+			),
+			file = getVocabularyCachePath(vocabularyDirectory = vocabularyDirectory)
+		)
+	}
+	DBI::dbWriteTable(
+		conn = connection,
+		name = DBI::Id(schema = "cdm", table = "concept"),
+		value = subset$concept,
+		append = TRUE
+	)
 	DBI::dbWriteTable(
 		conn = connection,
 		name = DBI::Id(schema = "cdm", table = "vocabulary"),
-		value = vocabulary[vocabulary$vocabulary_id %in% unique(concepts$vocabulary_id), , drop = FALSE],
+		value = subset$vocabulary,
 		append = TRUE
 	)
 	DBI::dbWriteTable(
 		conn = connection,
 		name = DBI::Id(schema = "cdm", table = "domain"),
-		value = domain[domain$domain_id %in% unique(concepts$domain_id), , drop = FALSE],
+		value = subset$domain,
 		append = TRUE
 	)
 	DBI::dbWriteTable(
 		conn = connection,
 		name = DBI::Id(schema = "cdm", table = "concept_class"),
-		value = conceptClass[
-			conceptClass$concept_class_id %in% unique(concepts$concept_class_id),
-			,
-			drop = FALSE
-		],
+		value = subset$conceptClass,
 		append = TRUE
 	)
 	ancestor <- tibble::tibble(
-		ancestor_concept_id = as.numeric(concepts$concept_id),
-		descendant_concept_id = as.numeric(concepts$concept_id),
+		ancestor_concept_id = as.numeric(subset$concept$concept_id),
+		descendant_concept_id = as.numeric(subset$concept$concept_id),
 		min_levels_of_separation = 0L,
 		max_levels_of_separation = 0L
 	)
@@ -107,5 +156,5 @@ writeVocabularySubset <- function(connection, mapping, vocabularyDirectory) {
 		value = ancestor,
 		append = TRUE
 	)
-	invisible(concepts)
+	invisible(subset$concept)
 }

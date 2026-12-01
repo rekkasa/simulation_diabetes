@@ -47,13 +47,15 @@ runStudy <- function(configurationPath = "configuration.yaml") {
 		nRequested = profile$pilot_n,
 		nGenerated = nrow(pilot$core)
 	)
+	pilot$priorHhfEventTimes <- NULL
 	writePopulation(
 		connection = connection,
 		population = pilot,
 		populationId = pilotId,
 		storeDiagnostics = "pilot" %in% configuration$run$store_internal_diagnostics_for,
 		eventSeed = configuration$run$base_seed + configuration$omop$event_seed_offset,
-		indexDate = configuration$omop$index_date
+		indexDate = configuration$omop$index_date,
+		writeEventLedger = FALSE
 	)
 	metrics <- evaluateCalibration(
 		populationId = pilotId,

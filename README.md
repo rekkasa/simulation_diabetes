@@ -42,6 +42,12 @@ and the curated standard concepts. The mapper reads the local Athena export in
 required vocabulary subset to the CDM database. The vocabulary directory is
 local input and is intentionally ignored by Git.
 
+The first materialization creates
+`vocabulary/study_vocabulary_subset.rds` after scanning `CONCEPT.csv`.
+Subsequent materializations reuse that local cache. Delete the cache and
+increment `vocabulary.subset_version` in `mapping.yaml` after changing a
+mapping or replacing the Athena export.
+
 The CDM database contains only factual clinical events and cohort rows. The
 private sidecar contains the simulator-to-CDM subject crosswalk; simulator
 truth remains in the raw simulator database and is never copied to the CDM.
