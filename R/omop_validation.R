@@ -7,7 +7,57 @@ getTableRowCount <- function(connection, schema, table) {
 	)$row_count[[1]]
 }
 
+validateRawOmopData <- function(connection) {
+	for (table in c("analysis.core", "analysis.nuisance", "analysis.factual", "truth.effects")) {
+		invalid <- DBI::dbGetQuery(
+			conn = connection,
+			statement = paste(
+				"WITH counts AS (SELECT population_id, COUNT(*) AS n,",
+				"COUNT(person_id) AS nonnull, COUNT(DISTINCT person_id) AS distinct_n",
+				"FROM", table, "GROUP BY population_id)",
+				"SELECT COUNT(*) AS n FROM metadata.population p",
+				"FULL OUTER JOIN counts c USING (population_id)",
+				"WHERE p.population_id IS NULL OR c.population_id IS NULL",
+				"OR c.n <> p.n_generated OR c.nonnull <> c.n OR c.distinct_n <> c.n"
+			)
+		)$n[[1]]
+		if (invalid > 0L) {
+			stop("Invalid raw population counts or keys: ", table, call. = FALSE)
+		}
+		if (table != "analysis.core") {
+			mismatch <- DBI::dbGetQuery(
+				conn = connection,
+				statement = paste(
+					"SELECT COUNT(*) AS n FROM ((SELECT population_id, person_id",
+					"FROM analysis.core EXCEPT SELECT population_id, person_id FROM", table,
+					") UNION ALL (SELECT population_id, person_id FROM", table,
+					"EXCEPT SELECT population_id, person_id FROM analysis.core))"
+				)
+			)$n[[1]]
+			if (mismatch > 0L) {
+				stop("Raw person keys do not match analysis.core: ", table, call. = FALSE)
+			}
+		}
+	}
+	invalid_events <- DBI::dbGetQuery(
+		conn = connection,
+		statement = paste(
+			"SELECT COUNT(*) AS n FROM analysis.event_ledger e",
+			"LEFT JOIN metadata.population p ON e.population_id = p.population_id",
+			"LEFT JOIN analysis.core c ON e.population_id = c.population_id",
+			"AND e.person_id = c.person_id",
+			"WHERE p.population_id IS NULL OR p.split NOT IN ('train', 'test')",
+			"OR c.person_id IS NULL"
+		)
+	)$n[[1]]
+	if (invalid_events > 0L) {
+		stop("Event ledger contains invalid population or person keys.", call. = FALSE)
+	}
+	invisible(TRUE)
+}
+
 validateOmopMaterialization <- function(connection, raw) {
+	metadata <- validateStudyPopulationMetadata(connection = connection)
 	peopleCount <- length(unique(stringr::str_c(
 		raw$people$population_id,
 		raw$people$person_id,
@@ -24,6 +74,70 @@ validateOmopMaterialization <- function(connection, raw) {
 		!setequal(truth$person_id, people$person_id) ||
 		any(!truth$split %in% c("train", "test"))) {
 		stop("Truth rows must match CDM persons exactly once.", call. = FALSE)
+	}
+	populations <- metadata$populations
+	populations <- populations[populations$split %in% c("train", "test"), ]
+	for (index in seq_len(nrow(populations))) {
+		population <- populations[index, ]
+		members <- truth[truth$population_id == population$population_id, ]
+		if (nrow(members) != population$n_generated ||
+			any(members$split != population$split) ||
+			any(members$replicate_id != population$replicate_id)) {
+			stop("Truth membership does not match population metadata.", call. = FALSE)
+		}
+		table <- if (population$split == "test") {
+			"cohort_test_shared"
+		} else {
+			stringr::str_c("cohort_train_", population$replicate_id)
+		}
+		identifier <- DBI::dbQuoteIdentifier(
+			conn = connection,
+			x = DBI::Id(schema = "results", table = table)
+		)
+		population_id <- DBI::dbQuoteString(
+			conn = connection,
+			x = population$population_id
+		)
+		difference <- DBI::dbGetQuery(
+			conn = connection,
+			statement = paste(
+				"WITH expected AS (SELECT cohort.* FROM results.cohort cohort",
+				"JOIN truth.person_truth truth ON cohort.subject_id = truth.person_id",
+				"WHERE truth.population_id =", population_id, "),",
+				"actual AS (SELECT * FROM", identifier, ")",
+				"SELECT COUNT(*) AS n FROM ((SELECT * FROM expected EXCEPT ALL",
+				"SELECT * FROM actual) UNION ALL (SELECT * FROM actual EXCEPT ALL",
+				"SELECT * FROM expected))"
+			)
+		)$n[[1]]
+		if (difference != 0L) {
+			stop("Cohort rows do not match population membership: ", table, call. = FALSE)
+		}
+		missing_subjects <- DBI::dbGetQuery(
+			conn = connection,
+			statement = paste(
+				"SELECT COUNT(*) AS n FROM (SELECT person_id FROM truth.person_truth",
+				"WHERE population_id =", population_id,
+				"EXCEPT SELECT subject_id FROM", identifier, ")"
+			)
+		)$n[[1]]
+		if (missing_subjects > 0L) {
+			stop("Cohort subjects do not match population truth: ", table, call. = FALSE)
+		}
+	}
+	if (any(!truth$population_id %in% populations$population_id)) {
+		stop("Truth membership does not match population metadata.", call. = FALSE)
+	}
+	aliases <- DBI::dbGetQuery(
+		conn = connection,
+		statement = paste(
+			"SELECT table_name FROM information_schema.tables",
+			"WHERE table_schema = 'results' AND table_name LIKE 'cohort_test_%'",
+			"AND table_name <> 'cohort_test_shared'"
+		)
+	)
+	if (nrow(aliases) > 0L) {
+		stop("Per-replicate test cohort aliases are not allowed.", call. = FALSE)
 	}
 	values <- truth[, c("true_propensity", "p0", "p1", "true_cate")]
 	if (any(!is.finite(as.matrix(values))) ||

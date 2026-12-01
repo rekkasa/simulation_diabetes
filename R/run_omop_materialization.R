@@ -1,7 +1,10 @@
 # OMOP materialization runner -------------------------------------------------
 
 sourceOmopMaterializationFiles <- function() {
-	for (file in c("omop_mapping.R", "omop_vocabulary.R", "omop_cdm.R", "omop_validation.R")) {
+	for (file in c(
+		"configuration.R", "duckdb_storage.R", "omop_mapping.R",
+		"omop_vocabulary.R", "omop_cdm.R", "omop_validation.R"
+	)) {
 		source(file.path("R", file))
 	}
 }

@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 dgp_name: primary_empagliflozin_sitagliptin
 dgp_version: 1.0.0
 active_profile: prototype
@@ -7,11 +7,11 @@ profiles:
   prototype:
     pilot_n: 100000
     train_n: 25000
-    test_n: 25000
+    test_n: 100000
     replicates: 1
 
 run:
-  name: primary_dgp_prototype
+  name: primary_dgp_prototype_shared_test
   base_seed: 20261130
   output_directory: output
   overwrite_existing_database: false
@@ -19,7 +19,7 @@ run:
   store_internal_diagnostics_for: [pilot]
 
 database:
-  file_name: primary_dgp_prototype.duckdb
+  file_name: primary_dgp_prototype_shared_test.duckdb
   schemas: [metadata, analysis, truth, diagnostics]
 
 omop:

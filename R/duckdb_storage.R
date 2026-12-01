@@ -40,7 +40,9 @@ writeRunMetadata <- function(
 		base_seed = as.numeric(configuration$run$base_seed),
 		configuration_yaml = configurationText,
 		configuration_sha256 = configurationHash,
-		simulator_version = "0.1.0"
+		configuration_schema_version = 2L,
+		population_layout = "shared_test_v1",
+		simulator_version = "0.2.0"
 	)
 	writeTable(
 		connection = connection,
@@ -161,7 +163,88 @@ writeTable <- function(connection, schema, table, data) {
 	)
 }
 
+validateStudyPopulationMetadata <- function(connection) {
+	invalid <- function(message) {
+		stop("Invalid study population metadata: ", message, call. = FALSE)
+	}
+	read_metadata <- function(table) {
+		tryCatch(
+			expr = DBI::dbReadTable(
+				conn = connection,
+				name = DBI::Id(schema = "metadata", table = table)
+			),
+			error = function(error) invalid("missing or unreadable metadata tables")
+		)
+	}
+	run <- read_metadata(table = "run")
+	populations <- read_metadata(table = "population")
+	run_fields <- c(
+		"run_id", "base_seed", "configuration_yaml", "configuration_sha256",
+		"configuration_schema_version", "population_layout", "simulator_version"
+	)
+	population_fields <- c(
+		"population_id", "run_id", "split", "replicate_id", "seed",
+		"n_requested", "n_generated"
+	)
+	if (nrow(run) != 1L || !all(run_fields %in% names(run)) ||
+		!all(population_fields %in% names(populations))) {
+		invalid("missing fields or incorrect run count")
+	}
+	if (anyNA(run[run_fields]) ||
+		!identical(as.numeric(run$configuration_schema_version), 2) ||
+		!identical(run$population_layout, "shared_test_v1") ||
+		!identical(run$simulator_version, "0.2.0")) {
+		invalid("unsupported or malformed run markers")
+	}
+	configuration <- tryCatch(
+		expr = yaml::yaml.load(string = run$configuration_yaml),
+		error = function(error) invalid("malformed configuration YAML")
+	)
+	plan <- tryCatch(
+		expr = {
+			validateConfiguration(configuration = configuration, validateFiles = FALSE)
+			getStudyPopulationPlan(configuration = configuration)
+		},
+		error = function(error) invalid("invalid stored configuration")
+	)
+	if (!identical(
+		digest::digest(object = run$configuration_yaml, algo = "sha256"),
+		run$configuration_sha256
+	) || !identical(run$run_id, configuration$run$name) ||
+		run$base_seed != configuration$run$base_seed) {
+		invalid("run does not match stored configuration")
+	}
+	if (nrow(populations) != nrow(plan) || anyNA(populations[population_fields]) ||
+		anyDuplicated(populations$population_id)) {
+		invalid("missing, duplicate, or malformed populations")
+	}
+	for (field in c("population_id", "run_id", "split")) {
+		if (!is.character(populations[[field]])) {
+			invalid("malformed population field types")
+		}
+	}
+	for (field in c("replicate_id", "seed", "n_requested", "n_generated")) {
+		if (!is.numeric(populations[[field]])) {
+			invalid("malformed population field types")
+		}
+	}
+	populations <- populations[match(plan$population_id, populations$population_id), , drop = FALSE]
+	if (anyNA(populations$population_id)) {
+		invalid("population identifiers do not match the plan")
+	}
+	for (field in setdiff(names(plan), "event_seed")) {
+		if (!all(populations[[field]] == plan[[field]])) {
+			invalid(paste("population", field, "does not match the plan"))
+		}
+	}
+	if (!all(populations$n_generated == plan$n_requested)) {
+		invalid("generated population sizes do not match the plan")
+	}
+	invisible(list(run = run, populations = populations))
+}
+
 createAnalysisViews <- function(connection) {
+	validateStudyPopulationMetadata(connection = connection)
 	DBI::dbExecute(
 		conn = connection,
 		statement = paste(

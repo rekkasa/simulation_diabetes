@@ -13,6 +13,7 @@ sourceSimulationFiles <- function() {
 runStudy <- function(configurationPath = "configuration.yaml") {
 	configuration <- readConfiguration(path = configurationPath)
 	profile <- getActiveProfile(configuration = configuration)
+	plan <- getStudyPopulationPlan(configuration = configuration)
 	directory <- configuration$run$output_directory
 	dir.create(path = directory, recursive = TRUE, showWarnings = FALSE)
 	databasePath <- file.path(directory, configuration$database$file_name)
@@ -30,11 +31,11 @@ runStudy <- function(configurationPath = "configuration.yaml") {
 		configurationHash = hashConfiguration(path = configurationPath)
 	)
 
-	pilotId <- paste(runId, "pilot", "0", sep = "_")
+	pilotId <- plan$population_id[1]
 	pilot <- generatePopulation(
 		n = profile$pilot_n,
 		configuration = configuration,
-		seed = configuration$run$base_seed
+		seed = plan$seed[1]
 	)
 	validatePopulation(population = pilot, configuration = configuration)
 	writePopulationMetadata(
@@ -43,7 +44,7 @@ runStudy <- function(configurationPath = "configuration.yaml") {
 		populationId = pilotId,
 		split = "pilot",
 		replicateId = 0,
-		seed = configuration$run$base_seed,
+		seed = plan$seed[1],
 		nRequested = profile$pilot_n,
 		nGenerated = nrow(pilot$core)
 	)
@@ -53,7 +54,7 @@ runStudy <- function(configurationPath = "configuration.yaml") {
 		population = pilot,
 		populationId = pilotId,
 		storeDiagnostics = "pilot" %in% configuration$run$store_internal_diagnostics_for,
-		eventSeed = configuration$run$base_seed + configuration$omop$event_seed_offset,
+		eventSeed = plan$event_seed[1],
 		indexDate = configuration$omop$index_date,
 		writeEventLedger = FALSE
 	)
@@ -94,23 +95,16 @@ runStudy <- function(configurationPath = "configuration.yaml") {
 		stop("Pilot population failed mandatory calibration targets.", call. = FALSE)
 	}
 
-	for (replicateId in seq_len(profile$replicates)) {
+	for (index in seq.int(from = 2L, to = nrow(plan))) {
 		writeStudyPopulation(
 			connection = connection,
 			runId = runId,
-			split = "train",
-			replicateId = replicateId,
-			n = profile$train_n,
-			seed = configuration$run$base_seed + replicateId * 2L - 1L,
-			configuration = configuration
-		)
-		writeStudyPopulation(
-			connection = connection,
-			runId = runId,
-			split = "test",
-			replicateId = replicateId,
-			n = profile$test_n,
-			seed = configuration$run$base_seed + replicateId * 2L,
+			populationId = plan$population_id[index],
+			split = plan$split[index],
+			replicateId = plan$replicate_id[index],
+			n = plan$n_requested[index],
+			seed = plan$seed[index],
+			eventSeed = plan$event_seed[index],
 			configuration = configuration
 		)
 	}
@@ -121,13 +115,14 @@ runStudy <- function(configurationPath = "configuration.yaml") {
 writeStudyPopulation <- function(
 	connection,
 	runId,
+	populationId,
 	split,
 	replicateId,
 	n,
 	seed,
+	eventSeed,
 	configuration
 ) {
-	populationId <- paste(runId, split, replicateId, sep = "_")
 	population <- generatePopulation(n = n, configuration = configuration, seed = seed)
 	validatePopulation(population = population, configuration = configuration)
 	writePopulationMetadata(
@@ -145,12 +140,12 @@ writeStudyPopulation <- function(
 		population = population,
 		populationId = populationId,
 		storeDiagnostics = split %in% configuration$run$store_internal_diagnostics_for,
-		eventSeed = seed + configuration$omop$event_seed_offset,
+		eventSeed = eventSeed,
 		indexDate = configuration$omop$index_date
 	)
 }
 
-if (identical(environment(), globalenv()) && !interactive()) {
+if (sys.nframe() == 0L && !interactive()) {
 	sourceSimulationFiles()
 	arguments <- commandArgs(trailingOnly = TRUE)
 	configurationPath <- if (length(arguments) == 0) "configuration.yaml" else arguments[1]

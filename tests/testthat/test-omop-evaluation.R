@@ -27,6 +27,16 @@ testthat::test_that("prediction truth joins preserve order and calculate metrics
 	testthat::expect_equal(metrics$mae, 0.1)
 	testthat::expect_equal(metrics$mean_error, 0.1)
 	testthat::expect_equal(metrics$correlation, 1)
+	perfect <- predictions
+	perfect$plce <- result$true_cate
+	second_result <- readPredictionTruth(
+		predictions = perfect,
+		population = population,
+		cdmDatabasePath = path
+	)
+	testthat::expect_equal(second_result$subjectId, result$subjectId)
+	testthat::expect_equal(second_result$true_cate, result$true_cate)
+	testthat::expect_equal(calculateCateMetrics(predictionTruth = second_result)$rmse, 0)
 	constant <- result
 	constant$plce <- 0.3
 	constant$plce_error <- constant$plce - constant$true_cate
@@ -63,7 +73,7 @@ testthat::test_that("truth materialization rejects missing and duplicate source 
 	people <- data.frame(
 		population_id = c("a", "b"), person_id = c(1L, 1L), cdm_person_id = c(1, 2),
 		index_date = as.Date(c("2025-01-01", "2025-01-01")),
-		split = c("train", "test"), replicate_id = 1L
+		split = c("train", "test"), replicate_id = c(1L, 0L)
 	)
 	truth <- data.frame(
 		population_id = c("a", "b"), person_id = c(1L, 1L),
@@ -82,4 +92,5 @@ testthat::test_that("truth materialization rejects missing and duplicate source 
 	result <- DBI::dbGetQuery(conn = connection, statement = "SELECT * FROM truth.person_truth ORDER BY person_id")
 	testthat::expect_equal(result$source_person_id, c(1, 1))
 	testthat::expect_equal(result$population_id, c("a", "b"))
+	testthat::expect_equal(result$replicate_id, c(1L, 0L))
 })

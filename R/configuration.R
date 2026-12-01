@@ -30,7 +30,7 @@ getActiveProfile <- function(configuration) {
 	profile
 }
 
-validateConfiguration <- function(configuration) {
+validateConfiguration <- function(configuration, validateFiles = TRUE) {
 	requiredFields <- c(
 		"schema_version", "active_profile", "profiles", "run", "database", "omop",
 		"population", "liabilities", "transforms", "measurements", "histories",
@@ -46,7 +46,9 @@ validateConfiguration <- function(configuration) {
 			call. = FALSE
 		)
 	}
-	if (!identical(as.integer(configuration$schema_version), 1L)) {
+	if (!is.numeric(configuration$schema_version) ||
+		length(configuration$schema_version) != 1 ||
+		is.na(configuration$schema_version) || configuration$schema_version != 2) {
 		stop("Unsupported configuration schema_version.", call. = FALSE)
 	}
 	profile <- getActiveProfile(configuration = configuration)
@@ -54,6 +56,7 @@ validateConfiguration <- function(configuration) {
 	validatePositiveInteger(value = profile$train_n, name = "profiles.train_n")
 	validatePositiveInteger(value = profile$test_n, name = "profiles.test_n")
 	validatePositiveInteger(value = profile$replicates, name = "profiles.replicates")
+	getStudyPopulationPlan(configuration = configuration)
 	validateProbability(
 		value = configuration$population$sex$female_probability,
 		name = "population.sex.female_probability"
@@ -62,7 +65,7 @@ validateConfiguration <- function(configuration) {
 	validateBounds(configuration = configuration)
 	validateOmopConfiguration(configuration = configuration)
 	validateCalibrationTargets(configuration = configuration)
-	validateReportConfiguration(configuration = configuration)
+	validateReportConfiguration(configuration = configuration, validateFiles = validateFiles)
 	invisible(configuration)
 }
 
@@ -82,7 +85,7 @@ validateOmopConfiguration <- function(configuration) {
 	invisible(omop)
 }
 
-validateReportConfiguration <- function(configuration) {
+validateReportConfiguration <- function(configuration, validateFiles = TRUE) {
 	report <- configuration$report
 	if (!is.logical(report$enabled) || length(report$enabled) != 1) {
 		stop("report.enabled must be one logical value.", call. = FALSE)
@@ -110,17 +113,62 @@ validateReportConfiguration <- function(configuration) {
 			call. = FALSE
 		)
 	}
-	templatePath <- file.path(dirname(configuration$configurationPath), report$template)
-	if (!file.exists(templatePath)) {
-		stop("Configured report template does not exist: ", templatePath, call. = FALSE)
+	if (validateFiles) {
+		templatePath <- file.path(dirname(configuration$configurationPath), report$template)
+		if (!file.exists(templatePath)) {
+			stop("Configured report template does not exist: ", templatePath, call. = FALSE)
+		}
 	}
 	invisible(report)
 }
 
 validatePositiveInteger <- function(value, name) {
-	if (length(value) != 1 || !is.finite(value) || value < 1 || value != as.integer(value)) {
+	if (!is.numeric(value) || length(value) != 1 || !is.finite(value) ||
+		value < 1 || value > .Machine$integer.max || value != floor(value)) {
 		stop(name, " must be one positive integer.", call. = FALSE)
 	}
+}
+
+getStudyPopulationPlan <- function(configuration) {
+	profile <- getActiveProfile(configuration = configuration)
+	for (field in c("pilot_n", "train_n", "test_n", "replicates")) {
+		validatePositiveInteger(value = profile[[field]], name = field)
+	}
+	validatePositiveInteger(value = configuration$run$base_seed, name = "run.base_seed")
+	validatePositiveInteger(
+		value = configuration$omop$event_seed_offset,
+		name = "omop.event_seed_offset"
+	)
+	run_id <- configuration$run$name
+	if (!is.character(run_id) || length(run_id) != 1 ||
+		is.na(run_id) || !nzchar(run_id)) {
+		stop("run.name must be a nonempty string.", call. = FALSE)
+	}
+	base_seed <- as.double(configuration$run$base_seed)
+	offset <- as.double(configuration$omop$event_seed_offset)
+	max_seed <- base_seed + max(2, 2 * as.double(profile$replicates) - 1)
+	if (max_seed + offset > .Machine$integer.max) {
+		stop("Population or event seeds exceed the supported integer range.", call. = FALSE)
+	}
+	if ((offset %% 2 == 1 && offset <= 2 * as.double(profile$replicates) - 1) ||
+		(offset %% 2 == 0 && offset <= max(2, 2 * as.double(profile$replicates) - 2))) {
+		stop("Population and event seeds must not collide.", call. = FALSE)
+	}
+	replicate_id <- seq_len(profile$replicates)
+	seeds <- c(base_seed, base_seed + 2 * replicate_id - 1, base_seed + 2)
+	tibble::tibble(
+		population_id = c(
+			paste(run_id, "pilot", 0, sep = "_"),
+			paste(run_id, "train", replicate_id, sep = "_"),
+			paste(run_id, "test_shared", sep = "_")
+		),
+		run_id = run_id,
+		split = c("pilot", rep("train", length(replicate_id)), "test"),
+		replicate_id = c(0L, replicate_id, 0L),
+		seed = seeds,
+		event_seed = seeds + offset,
+		n_requested = c(profile$pilot_n, rep(profile$train_n, profile$replicates), profile$test_n)
+	)
 }
 
 validateProbability <- function(value, name) {

@@ -5,6 +5,7 @@ createOmopTables <- function(connection) {
 		"CREATE SCHEMA cdm",
 		"CREATE SCHEMA results",
 		"CREATE SCHEMA truth",
+		"CREATE SCHEMA metadata",
 		paste(
 			"CREATE TABLE truth.person_truth (person_id BIGINT NOT NULL, index_date DATE NOT NULL,",
 			"population_id VARCHAR NOT NULL, source_person_id BIGINT NOT NULL, split VARCHAR NOT NULL,",
@@ -432,7 +433,11 @@ writeCdmCohorts <- function(connection, materialized, mapping) {
 				people$split == split & people$replicate_id == replicateId
 			]
 			splitCohort <- cohort[cohort$subject_id %in% personIds, , drop = FALSE]
-			tableName <- stringr::str_c("cohort_", split, "_", replicateId)
+			tableName <- if (split == "test") {
+				"cohort_test_shared"
+			} else {
+				stringr::str_c("cohort_train_", replicateId)
+			}
 			DBI::dbWriteTable(
 				conn = connection,
 				name = DBI::Id(schema = "results", table = tableName),
@@ -506,12 +511,22 @@ materializeOmopCdm <- function(
 		read_only = TRUE
 	)
 	on.exit(DBI::dbDisconnect(conn = rawConnection, shutdown = TRUE), add = TRUE)
+	metadata <- validateStudyPopulationMetadata(connection = rawConnection)
+	validateRawOmopData(connection = rawConnection)
 	raw <- readSimulationMaterializationData(connection = rawConnection)
 	if (nrow(raw$people) == 0L) {
 		stop("Raw simulator database contains no train or test populations.", call. = FALSE)
 	}
 	cdmConnection <- openOmopDatabase(path = cdmDatabasePath, overwrite = overwrite)
 	on.exit(closeOmopDatabase(connection = cdmConnection), add = TRUE)
+	for (table in c("run", "population")) {
+		data <- if (table == "run") metadata$run else metadata$populations
+		DBI::dbWriteTable(
+			conn = cdmConnection,
+			name = DBI::Id(schema = "metadata", table = table),
+			value = data
+		)
+	}
 	vocabularyDirectory <- file.path(dirname(mappingPath), mapping$vocabulary$directory)
 	writeVocabularySubset(
 		connection = cdmConnection,
