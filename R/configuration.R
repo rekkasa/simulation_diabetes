@@ -32,7 +32,7 @@ getActiveProfile <- function(configuration) {
 
 validateConfiguration <- function(configuration) {
 	requiredFields <- c(
-		"schema_version", "active_profile", "profiles", "run", "database",
+		"schema_version", "active_profile", "profiles", "run", "database", "omop",
 		"population", "liabilities", "transforms", "measurements", "histories",
 		"utilization", "medication_histories", "safety_histories",
 		"treatment_assignment", "comparator_risk", "treatment_effect",
@@ -60,9 +60,26 @@ validateConfiguration <- function(configuration) {
 	)
 	validateLiabilityCorrelation(configuration = configuration)
 	validateBounds(configuration = configuration)
+	validateOmopConfiguration(configuration = configuration)
 	validateCalibrationTargets(configuration = configuration)
 	validateReportConfiguration(configuration = configuration)
 	invisible(configuration)
+}
+
+validateOmopConfiguration <- function(configuration) {
+	omop <- configuration$omop
+	indexDate <- tryCatch(
+		expr = as.Date(omop$index_date),
+		error = function(error) NA
+	)
+	if (length(indexDate) != 1 || is.na(indexDate)) {
+		stop("omop.index_date must be an ISO-8601 calendar date.", call. = FALSE)
+	}
+	validatePositiveInteger(
+		value = omop$event_seed_offset,
+		name = "omop.event_seed_offset"
+	)
+	invisible(omop)
 }
 
 validateReportConfiguration <- function(configuration) {

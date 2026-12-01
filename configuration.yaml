@@ -22,6 +22,10 @@ database:
   file_name: primary_dgp_prototype.duckdb
   schemas: [metadata, analysis, truth, diagnostics]
 
+omop:
+  index_date: "2025-01-01"
+  event_seed_offset: 100000
+
 report:
   enabled: true
   engine: quarto

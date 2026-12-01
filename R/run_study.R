@@ -3,7 +3,7 @@
 sourceSimulationFiles <- function() {
 	for (file in c(
 		"configuration.R", "random_draws.R", "generate_baseline.R",
-		"generate_truth.R", "validation.R", "duckdb_storage.R", "calibration.R",
+		"generate_truth.R", "event_ledger.R", "validation.R", "duckdb_storage.R", "calibration.R",
 		"diagnostics_report.R"
 	)) {
 		source(file.path("R", file))
@@ -51,7 +51,9 @@ runStudy <- function(configurationPath = "configuration.yaml") {
 		connection = connection,
 		population = pilot,
 		populationId = pilotId,
-		storeDiagnostics = "pilot" %in% configuration$run$store_internal_diagnostics_for
+		storeDiagnostics = "pilot" %in% configuration$run$store_internal_diagnostics_for,
+		eventSeed = configuration$run$base_seed + configuration$omop$event_seed_offset,
+		indexDate = configuration$omop$index_date
 	)
 	metrics <- evaluateCalibration(
 		populationId = pilotId,
@@ -125,7 +127,9 @@ writeStudyPopulation <- function(
 		connection = connection,
 		population = population,
 		populationId = populationId,
-		storeDiagnostics = split %in% configuration$run$store_internal_diagnostics_for
+		storeDiagnostics = split %in% configuration$run$store_internal_diagnostics_for,
+		eventSeed = seed + configuration$omop$event_seed_offset,
+		indexDate = configuration$omop$index_date
 	)
 }
 

@@ -128,7 +128,12 @@ generateBaselinePopulation <- function(n, configuration) {
 		hhf_count_transform = histories$hhfCountTransform,
 		hhf_recency_decay = histories$hhfRecency
 	)
-	list(core = core, nuisance = nuisance, internal = internal)
+	list(
+		core = core,
+		nuisance = nuisance,
+		internal = internal,
+		priorHhfEventTimes = histories$priorHhfEventTimes
+	)
 }
 
 drawDiabetesDuration <- function(n, age, ageZ, configuration) {
@@ -396,10 +401,20 @@ generateClinicalHistories <- function(
 			hhfTimeSpecification$severe_egfr_hinge * hinges$severeEgfr +
 			hhfTimeSpecification$frailty_z * measurements$frailtyZ
 	) / configuration$population$baseline_window_days
-	daysSincePreviousHhf <- drawHhfRecency(
+	priorHhfEventTimes <- drawHhfEventTimes(
 		count = priorHhfCount,
 		rate = hhfRate,
 		baselineWindowDays = configuration$population$baseline_window_days
+	)
+	daysSincePreviousHhf <- vapply(
+		X = priorHhfEventTimes,
+		FUN = function(times) {
+			if (length(times) == 0) {
+				return(0)
+			}
+			min(times)
+		},
+		FUN.VALUE = numeric(1)
 	)
 	hhfAnyIndicator <- as.integer(priorHhfCount > 0L)
 	hhfCountTransform <- transformCount(
@@ -419,6 +434,7 @@ generateClinicalHistories <- function(
 		myocardialInfarction = as.integer(myocardialInfarction),
 		priorHf = as.integer(priorHf),
 		priorHhfCount = as.integer(priorHhfCount),
+		priorHhfEventTimes = priorHhfEventTimes,
 		daysSincePreviousHhf = daysSincePreviousHhf,
 		hhfAny = hhfAnyIndicator,
 		hhfCountTransform = hhfCountTransform,

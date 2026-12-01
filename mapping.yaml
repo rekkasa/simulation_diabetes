@@ -1,0 +1,58 @@
+schema_version: 1
+
+cdm:
+  version: "5.4"
+  index_date: "2025-01-01"
+  observation_baseline_days: 365
+  followup_days: 365
+
+cohorts:
+  empagliflozin: 1001
+  sitagliptin: 1002
+  heart_failure_hospitalization: 1003
+
+vocabulary:
+  directory: vocabulary
+  subset_version: 1
+
+supporting_concept_ids: [32020, 32817, 38000177, 44814724, 44818702, 8554, 8876, 9531]
+
+concepts:
+  male: {concept_id: 8507, domain_id: Gender}
+  female: {concept_id: 8532, domain_id: Gender}
+  inpatient_visit: {concept_id: 9201, domain_id: Visit}
+  outpatient_visit: {concept_id: 9202, domain_id: Visit}
+  emergency_visit: {concept_id: 9203, domain_id: Visit}
+  type_2_diabetes: {concept_id: 201826, domain_id: Condition}
+  heart_failure: {concept_id: 316139, domain_id: Condition}
+  atrial_fibrillation: {concept_id: 313217, domain_id: Condition}
+  coronary_artery_disease: {concept_id: 317576, domain_id: Condition}
+  myocardial_infarction: {concept_id: 4329847, domain_id: Condition}
+  stroke_tia: {concept_id: 381591, domain_id: Condition}
+  peripheral_arterial_disease: {concept_id: 3654996, domain_id: Condition}
+  genital_infection: {concept_id: 4080452, domain_id: Condition}
+  diabetic_ketoacidosis: {concept_id: 443727, domain_id: Condition}
+  hypotension: {concept_id: 316447, domain_id: Condition}
+  osteoarthritis: {concept_id: 80180, domain_id: Condition}
+  chronic_back_pain: {concept_id: 4046660, domain_id: Condition}
+  bmi: {concept_id: 3038553, domain_id: Measurement, unit_concept_id: 9531}
+  sbp: {concept_id: 3004249, domain_id: Measurement, unit_concept_id: 8876}
+  hba1c: {concept_id: 3004410, domain_id: Measurement, unit_concept_id: 8554}
+  egfr: {concept_id: 40764999, domain_id: Measurement, unit_concept_id: 0}
+  uacr_category: {concept_id: 3034485, domain_id: Measurement, unit_concept_id: 0}
+  frailty: {concept_id: 37017370, domain_id: Measurement, unit_concept_id: 0}
+  insulin: {concept_id: 1502905, domain_id: Drug}
+  loop_diuretic: {concept_id: 956874, domain_id: Drug}
+  empagliflozin: {concept_id: 45774751, domain_id: Drug}
+  sitagliptin: {concept_id: 1580747, domain_id: Drug}
+  vaccination: {concept_id: 43296502, domain_id: Drug}
+  orthopedic_visit: {concept_id: 4028908, domain_id: Procedure}
+  joint_imaging: {concept_id: 4028908, domain_id: Procedure}
+  physical_therapy: {concept_id: 4028908, domain_id: Procedure}
+  preventive_visit: {concept_id: 4028908, domain_id: Procedure}
+  screening: {concept_id: 4028908, domain_id: Procedure}
+  routine_lab_order: {concept_id: 4028908, domain_id: Procedure}
+
+pools:
+  glucose_lowering_history: [1503297, 1560171, 1525215, 40170911, 1529331]
+  minor_diagnosis: [80180, 4046660, 316447, 381591, 373503]

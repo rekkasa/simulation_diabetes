@@ -1,7 +1,8 @@
 simulationRoot <- normalizePath(path = file.path("..", ".."), mustWork = TRUE)
 for (file in c(
 	"configuration.R", "random_draws.R", "generate_baseline.R",
-	"generate_truth.R", "validation.R", "duckdb_storage.R", "calibration.R",
+	"generate_truth.R", "event_ledger.R", "validation.R", "duckdb_storage.R", "calibration.R",
+	"omop_mapping.R", "omop_vocabulary.R", "omop_cdm.R", "omop_validation.R",
 	"diagnostics_report.R"
 )) {
 	source(file.path(simulationRoot, "R", file))

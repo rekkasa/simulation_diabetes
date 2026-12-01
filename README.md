@@ -23,6 +23,33 @@ primary_dgp_prototype.duckdb
 primary_dgp_prototype_pilot_diagnostics.html
 ```
 
+## OMOP CDM Materialization
+
+The simulator persists a factual event ledger alongside the raw analysis
+tables. Materialize train and test people into a separate OMOP CDM v5.4 DuckDB
+database with:
+
+```sh
+Rscript R/run_omop_materialization.R \
+  output/primary_dgp_prototype.duckdb \
+  output/primary_dgp_prototype_omop.duckdb \
+  output/primary_dgp_prototype_omop_private.duckdb
+```
+
+`mapping.yaml` defines the fixed index date, cohort IDs, logical event mappings,
+and the curated standard concepts. The mapper reads the local Athena export in
+`vocabulary/`, validates every mapped concept, and writes only the study's
+required vocabulary subset to the CDM database. The vocabulary directory is
+local input and is intentionally ignored by Git.
+
+The CDM database contains only factual clinical events and cohort rows. The
+private sidecar contains the simulator-to-CDM subject crosswalk; simulator
+truth remains in the raw simulator database and is never copied to the CDM.
+
+For PLCE extraction, use the appropriate `results.cohort_train_<replicate>` or
+`results.cohort_test_<replicate>` table. Prior HHF is intentionally retained,
+so configure `removeSubjectsWithPriorOutcome = FALSE`.
+
 ## Data Boundaries
 
 - `analysis.core_dataset` contains the 25 core baseline variables, factual

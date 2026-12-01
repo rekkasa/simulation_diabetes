@@ -15,7 +15,8 @@ generatePopulation <- function(n, configuration, seed) {
 				nuisance = baseline$nuisance,
 				factual = truth$factual,
 				truth = truth$truth,
-				internal = cbind(baseline$internal, truth$internal)
+				internal = cbind(baseline$internal, truth$internal),
+				priorHhfEventTimes = baseline$priorHhfEventTimes
 			)
 		}
 	)

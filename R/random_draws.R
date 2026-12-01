@@ -79,14 +79,32 @@ drawHurdleNegativeBinomial <- function(anyProbability, logMean, dispersion) {
 	list(has_event = hasEvent, count = count)
 }
 
-drawHhfRecency <- function(count, rate, baselineWindowDays) {
-	recency <- rep(0, length(count))
+drawHhfEventTimes <- function(count, rate, baselineWindowDays) {
+	eventTimes <- vector(mode = "list", length = length(count))
 	positiveIndexes <- which(count > 0)
 	for (index in positiveIndexes) {
 		uniform <- stats::runif(n = count[index])
-		times <- -log(1 - uniform * (1 - exp(-rate[index] * baselineWindowDays))) /
-			rate[index]
-		recency[index] <- min(times)
+		eventTimes[[index]] <- -log(
+			1 - uniform * (1 - exp(-rate[index] * baselineWindowDays))
+		) / rate[index]
 	}
-	recency
+	eventTimes
+}
+
+drawHhfRecency <- function(count, rate, baselineWindowDays) {
+	eventTimes <- drawHhfEventTimes(
+		count = count,
+		rate = rate,
+		baselineWindowDays = baselineWindowDays
+	)
+	vapply(
+		X = eventTimes,
+		FUN = function(times) {
+			if (length(times) == 0) {
+				return(0)
+			}
+			min(times)
+		},
+		FUN.VALUE = numeric(1)
+	)
 }
