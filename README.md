@@ -129,21 +129,57 @@ FeatureExtraction, and DatabaseConnector:
 ```sh
 Rscript R/run_rmse_study.R \
   output/primary_dgp_rmse_study_shared_test_omop.duckdb \
-  output/rmse_study_results
+  output/rmse_study_results --workers 2
 ```
 
-The runner requires an existing CDM file and a new output directory whose parent
-already exists. It runs S, T, and X learners for replicates 1 through 50, writes
-model artifacts under `replicate_<id>/<learner>/`, and checkpoints `results.csv`
-after each replicate with one success or failure row per replicate and learner,
-including seeds, metrics, failure stages, and error messages. The file
-`reproducibility.rds` records settings, population metadata, package versions,
-and run status. Training extraction, fit, prediction, and
-evaluation failures are recorded per learner and do not stop the remaining fits;
-the command exits unsuccessfully if any learner fails.
-Setup or shared-test extraction failures stop the run; an interrupted run may
-leave partial artifacts or an incomplete `results.csv`. There is no resume option in the
-CLI, and the runner refuses an existing output directory, so use a fresh path.
+`--workers N` sets the maximum number of persistent worker processes (default
+2). `--threads-per-worker N` sets the DuckDB thread limit and common OpenMP,
+BLAS, and NumExpr thread environment variables for workers (default 1). Whether
+each numerical backend honors the environment settings depends on that backend.
+Size the worker count for available CPU and memory: each worker extracts and
+holds its own shared-test data and may hold fitted models.
+
+Parallel operation depends on shared read-only DuckDB extraction. Every process
+accessing the shared CDM must use a read-only connection, and no writer or
+materialization process may hold or modify the database during the study. Run
+the integration test below as a deployment gate before relying on concurrent
+extraction. The runner does not automatically execute that test; a skipped test
+is not proof that the extraction stack supports concurrent read-only access.
+
+The runner uses an existing CDM file and, for a new run, an output directory
+whose parent exists. It runs S, T, and X learners for replicates 1 through 50,
+with artifacts isolated under `replicate_<id>/<learner>/attempt_<n>/`. The
+coordinator checkpoints `results.csv` after each wave of completed worker jobs;
+it contains the latest success or failure row per replicate and learner,
+including attempt, worker, seeds, metrics, failure stage, and error message.
+`manifest.rds` records the inputs and integrity information used to validate
+resume. `reproducibility.rds` records run metadata and status. Setup and
+shared-test extraction failures stop the run. Training extraction, fit,
+prediction, and evaluation failures are reported per learner; the command exits
+unsuccessfully when failures remain.
+
+Pass `--resume` with the same CDM and output directory to continue missing work.
+Existing failed rows are retained unless `--retry-failed` is also supplied;
+successful rows are not retried. Resume requires `manifest.rds` to match the
+current database, study inputs, source files, R version, and library paths.
+Preserve the output and metadata: interrupted work can leave partial attempt
+directories, and subsequent attempts use new directories rather than replacing
+them. If a worker process dies, the coordinator stops without committing its
+current wave. A surviving worker may continue its current task briefly after
+the coordinator exits; check for remaining worker processes before resuming.
+Inspect errors and checkpoints before retrying.
+
+Only one coordinator can use an output directory at a time. The coordinator
+creates `.coordinator-lock` and removes it on normal cleanup. A lock left by an
+interrupted process must not be removed until its owner is known to be stopped.
+Do not delete the lock merely because a run appears slow.
+
+To exercise the extraction integration test, set `RMSE_INTEGRATION_CDM` to an
+existing materialized shared-test CDM with `results.cohort_test_shared` and run
+`Rscript tests/testthat.R` from `simulation/`. The test requires the extraction
+packages and two local R worker processes. It skips explicitly without the
+fixture or dependencies; extraction or read-only failures with an available
+fixture are test failures.
 
 Analysis should extract factual baseline covariates from `cdm` and `results`,
 not simulator truth or diagnostic tables. The raw core dataset has 25 baseline

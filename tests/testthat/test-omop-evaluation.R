@@ -124,3 +124,73 @@ testthat::test_that("truth materialization rejects missing and duplicate source 
 	testthat::expect_equal(result$population_id, c("a", "b"))
 	testthat::expect_equal(result$replicate_id, c(1L, 0L))
 })
+
+testthat::test_that("cached test truth matches existing evaluation and rejects invalid coverage", {
+	testthat::skip_if_not_installed("duckdb")
+	path <- tempfile(fileext = ".duckdb")
+	truth <- data.frame(
+		person_id = c(1, 2, 3, 4),
+		index_date = as.Date(rep("2025-01-01", 4)),
+		split = c("test", "test", "train", "test"),
+		replicate_id = c(0L, 0L, 1L, 1L),
+		true_propensity = c(0.5, 0.6, 0.7, 0.8),
+		p0 = c(0.3, 0.4, 0.5, 0.6), p1 = c(0.2, 0.2, 0.3, 0.4),
+		true_cate = c(0.1, 0.2, 0.2, 0.2)
+	)
+	connection <- DBI::dbConnect(drv = duckdb::duckdb(), dbdir = path)
+	DBI::dbExecute(conn = connection, statement = "CREATE SCHEMA truth")
+	DBI::dbWriteTable(conn = connection, name = DBI::Id(schema = "truth", table = "person_truth"),
+		value = truth)
+	DBI::dbDisconnect(conn = connection, shutdown = TRUE)
+	population <- data.frame(rowId = c(99, 12), subjectId = c(1, 2),
+		indexDate = truth$index_date[1:2])
+	predictions <- data.frame(rowId = c(12, 99), mu0 = c(0.5, 0.3),
+		mu1 = c(0.2, 0.1), plce = c(0.3, 0.2))
+	xPredictions <- data.frame(rowId = c(12, 99), tau_0 = c(0.4, 0.1),
+		tau_1 = c(0.2, 0.3), weight = c(0.5, 0.5), plce = c(0.3, 0.2))
+	cache <- readTestTruth(population = population, cdmDatabasePath = path)
+	testthat::expect_equal(cache$rowId, population$rowId)
+	for (input in list(predictions, xPredictions)) {
+		old <- readPredictionTruth(predictions = input, population = population, cdmDatabasePath = path)
+		result <- matchPredictionTruth(predictions = input, truthCache = cache[2:1, ])
+		rownames(result) <- NULL
+		testthat::expect_equal(result, old)
+		testthat::expect_equal(calculateCateMetrics(predictionTruth = result),
+			calculateCateMetrics(predictionTruth = old))
+	}
+	testthat::expect_error(matchPredictionTruth(predictions = predictions[1, ], truthCache = cache),
+		"cover")
+	invalid <- predictions
+	invalid$rowId[1] <- 123
+	testthat::expect_error(matchPredictionTruth(predictions = invalid, truthCache = cache), "cover")
+	invalid$rowId <- c(12, 12)
+	testthat::expect_error(matchPredictionTruth(predictions = invalid, truthCache = cache), "unique")
+	invalid <- xPredictions
+	invalid$weight[1] <- Inf
+	testthat::expect_error(matchPredictionTruth(predictions = invalid, truthCache = cache), "finite")
+	invalidCache <- cache
+	invalidCache$p0[1] <- NA_real_
+	testthat::expect_error(matchPredictionTruth(predictions = predictions, truthCache = invalidCache),
+		"finite")
+	invalidPopulation <- population
+	invalidPopulation$subjectId[1] <- 123
+	testthat::expect_error(readTestTruth(population = invalidPopulation, cdmDatabasePath = path),
+		"exactly matching")
+	testthat::expect_error(readTestTruth(population = population[1, ], cdmDatabasePath = path),
+		"exactly matching")
+	invalidPopulation <- population
+	invalidPopulation$subjectId[2] <- invalidPopulation$subjectId[1]
+	testthat::expect_error(readTestTruth(population = invalidPopulation, cdmDatabasePath = path),
+		"unique")
+	connection <- DBI::dbConnect(drv = duckdb::duckdb(), dbdir = path)
+	DBI::dbExecute(conn = connection, statement = "UPDATE truth.person_truth SET p0 = NULL WHERE person_id = 1")
+	DBI::dbDisconnect(conn = connection, shutdown = TRUE)
+	testthat::expect_error(readTestTruth(population = population, cdmDatabasePath = path), "finite")
+	connection <- DBI::dbConnect(drv = duckdb::duckdb(), dbdir = path)
+	DBI::dbExecute(conn = connection, statement = "UPDATE truth.person_truth SET p0 = 0.3 WHERE person_id = 1")
+	DBI::dbExecute(conn = connection, statement = paste(
+		"INSERT INTO truth.person_truth SELECT * FROM truth.person_truth WHERE person_id = 1"
+	))
+	DBI::dbDisconnect(conn = connection, shutdown = TRUE)
+	testthat::expect_error(readTestTruth(population = population, cdmDatabasePath = path), "unique")
+})

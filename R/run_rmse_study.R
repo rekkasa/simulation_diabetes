@@ -231,18 +231,114 @@ writeRmseMetadata <- function(metadata, path) {
 	invisible(path)
 }
 
-#' Fit and evaluate S, T, and X learners on independent training replicates
+#' Resolve the package installations used by the study
+#' @param packages Package names.
+#' @return Package names, resolved versions and installation paths.
+getRmseResolvedPackages <- function(packages) {
+	do.call(what = rbind, args = lapply(X = packages, FUN = function(package) {
+		path <- find.package(package = package, lib.loc = .libPaths(), quiet = TRUE)
+		if (!length(path)) {
+			return(data.frame(package = package, version = NA_character_, path = NA_character_))
+		}
+		data.frame(package = package,
+			version = as.character(utils::packageVersion(pkg = package, lib.loc = dirname(path))),
+			path = normalizePath(path = path, mustWork = TRUE))
+	}))
+}
+
+#' Construct the persisted RMSE results schema
+#' @return A zero-row results data frame.
+emptyRmseResults <- function() {
+	data.frame(replicate_id = integer(), learner = character(), seed = integer(),
+		train_population_seed = numeric(), test_population_seed = numeric(),
+		configuration_sha256 = character(), n_train = integer(), n_test = integer(),
+		status = character(), failure_stage = character(), error = character(),
+		person_count = integer(), rmse = numeric(), mae = numeric(), mean_error = numeric(),
+		correlation = numeric(), attempt = integer(), worker_id = integer())
+}
+
+#' Validate persisted or worker-returned RMSE results
+#' @param results Result rows.
+#' @param replicateIds Valid replicate identifiers.
+#' @param seed Base seed.
+#' @param expectedTrainN,expectedTestN Expected population sizes.
+#' @param metadata Selected population metadata and simulator configuration hash.
+#' @return Invisibly returns NULL.
+validateRmseResults <- function(results, replicateIds, seed, expectedTrainN, expectedTestN, metadata) {
+	schema <- emptyRmseResults()
+	if (!is.data.frame(results) || !identical(names(results), names(schema))) {
+		stop("Invalid results schema.", call. = FALSE)
+	}
+	numericColumns <- names(schema)[vapply(X = schema, FUN = is.numeric, FUN.VALUE = logical(1))]
+	characterColumns <- setdiff(names(schema), numericColumns)
+	if (!all(vapply(X = results[numericColumns], FUN = is.numeric, FUN.VALUE = logical(1))) ||
+		!all(vapply(X = results[characterColumns], FUN = is.character, FUN.VALUE = logical(1)))) {
+		stop("Invalid results column types.", call. = FALSE)
+	}
+	if (!nrow(results)) {
+		return(invisible(NULL))
+	}
+	learners <- c("S", "T", "X")
+	keys <- c("replicate_id", "learner", "seed", "status", "attempt", "worker_id", "n_test")
+	if (anyNA(results[keys]) || anyDuplicated(results[c("replicate_id", "learner")]) ||
+		any(!results$replicate_id %in% replicateIds) || any(!results$learner %in% learners) ||
+		any(!results$status %in% c("success", "failed")) ||
+		any(!is.finite(results$attempt) | results$attempt < 1 |
+			results$attempt != floor(results$attempt)) ||
+		any(!is.finite(results$worker_id) | results$worker_id < 1 |
+			results$worker_id != floor(results$worker_id)) ||
+		any(results$seed != seed + 3 * (results$replicate_id - 1) + match(results$learner, learners)) ||
+		any(results$n_test != expectedTestN)) {
+		stop("Invalid results keys or provenance.", call. = FALSE)
+	}
+	success <- results$status == "success"
+	metrics <- c("rmse", "mae", "mean_error")
+	trainSeeds <- metadata$populations$seed[metadata$populations$split == "train"][
+		match(results$replicate_id,
+			metadata$populations$replicate_id[metadata$populations$split == "train"])]
+	testSeed <- metadata$populations$seed[metadata$populations$split == "test"]
+	sameValue <- function(actual, expected) {
+		all((is.na(actual) & is.na(expected)) |
+			(!is.na(actual) & !is.na(expected) & actual == expected))
+	}
+	if (!sameValue(results$train_population_seed, trainSeeds) ||
+		!sameValue(results$test_population_seed, rep(testSeed, nrow(results))) ||
+		!sameValue(results$configuration_sha256, rep(metadata$configurationHash, nrow(results)))) {
+		stop("Invalid results population provenance.", call. = FALSE)
+	}
+	if (anyNA(results$n_train[success]) || any(results$n_train[success] != expectedTrainN) ||
+		anyNA(results$person_count[success]) || any(results$person_count[success] != expectedTestN) ||
+		any(!is.finite(as.matrix(results[success, metrics, drop = FALSE]))) ||
+		any(results$rmse[success] < 0) || any(results$mae[success] < 0) ||
+		any(!is.na(results$correlation) & (!is.finite(results$correlation) |
+			abs(results$correlation) > 1 + 1e-12)) ||
+		any(!is.na(results$failure_stage[success])) || any(!is.na(results$error[success])) ||
+		anyNA(results$failure_stage[!success]) || anyNA(results$error[!success]) ||
+		any(!nzchar(results$failure_stage[!success])) || any(!nzchar(results$error[!success])) ||
+		any(!is.na(results$person_count[!success])) ||
+		any(!is.na(as.matrix(results[!success, c(metrics, "correlation"), drop = FALSE])))) {
+		stop("Invalid results metrics or failure details.", call. = FALSE)
+	}
+	invisible(NULL)
+}
+
+#' Run a resumable shared-test RMSE study in independent processes
 #'
-#' @param cdmDatabasePath Existing materialized shared-test DuckDB database.
-#' @param outputDirectory New directory for model artifacts and results.csv.
-#' @param replicateIds Positive training replicate identifiers, defaulting to 1 through 50.
-#' @param seed Positive base seed used to derive independent learner seeds.
-#' @param expectedTrainN,expectedTestN Expected generated train and shared-test sizes.
-#' @return A data frame with one success or failure row per replicate and learner.
-runRmseStudy <- function(
-	cdmDatabasePath, outputDirectory, replicateIds = seq_len(50L), seed = 1L,
-	expectedTrainN = 5000L, expectedTestN = 100000L
-) {
+#' @param cdmDatabasePath Existing materialized database.
+#' @param outputDirectory New output directory, or an existing study when resuming.
+#' @param replicateIds Training replicate identifiers.
+#' @param seed Base learner seed.
+#' @param expectedTrainN,expectedTestN Expected population sizes.
+#' @param workers Number of persistent PSOCK workers.
+#' @param threadsPerWorker Thread limit inherited by each worker.
+#' @param resume Resume an existing study.
+#' @param retryFailed Retry failed learner rows on resume.
+#' @param sourceDirectory Directory containing the coordinator, evaluator and worker scripts.
+#' @return One result row per completed learner.
+runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = seq_len(50L),
+	seed = 1L, expectedTrainN = 5000L, expectedTestN = 100000L, workers = 2L,
+	threadsPerWorker = 1L,
+	resume = FALSE, retryFailed = FALSE, sourceDirectory = NULL) {
 	startedAt <- Sys.time()
 	if (!is.character(cdmDatabasePath) || length(cdmDatabasePath) != 1L ||
 		is.na(cdmDatabasePath) || !file.exists(cdmDatabasePath) || dir.exists(cdmDatabasePath)) {
@@ -253,185 +349,314 @@ runRmseStudy <- function(
 		any(replicateIds != floor(replicateIds)) || anyDuplicated(replicateIds) ||
 		!is.numeric(seed) || length(seed) != 1L || !is.finite(seed) || seed < 1 ||
 		seed != floor(seed) || seed + 3 * max(replicateIds) > .Machine$integer.max) {
-		stop("replicateIds and seed must be valid positive integers within the seed range.",
+		stop("replicateIds and seed must be valid positive integers within the seed range.", call. = FALSE)
+	}
+	for (value in list(expectedTrainN, expectedTestN, workers, threadsPerWorker)) {
+		if (!is.numeric(value) || length(value) != 1L || is.na(value) || !is.finite(value) ||
+			value < 1 || value != floor(value) || value > .Machine$integer.max) {
+			stop("Population sizes, workers and threadsPerWorker must be positive integers.", call. = FALSE)
+		}
+	}
+	if (!is.logical(resume) || length(resume) != 1L || is.na(resume) ||
+		!is.logical(retryFailed) || length(retryFailed) != 1L || is.na(retryFailed) ||
+		(retryFailed && !resume)) {
+		stop("resume and retryFailed must be logical; retryFailed requires resume.", call. = FALSE)
+	}
+	if (!is.character(outputDirectory) || length(outputDirectory) != 1L ||
+		is.na(outputDirectory) || !nzchar(outputDirectory) ||
+		(!resume && (file.exists(outputDirectory) || !dir.exists(dirname(outputDirectory)))) ||
+		(resume && !dir.exists(outputDirectory))) {
+		stop("outputDirectory must be a new directory in an existing parent, or an existing study on resume.",
 			call. = FALSE)
 	}
+	cdmDatabasePath <- normalizePath(path = cdmDatabasePath, mustWork = TRUE)
 	replicateIds <- as.integer(replicateIds)
-	for (size in list(expectedTrainN, expectedTestN)) {
-		if (!is.numeric(size) || length(size) != 1L || !is.finite(size) ||
-			size < 1 || size != floor(size) || size > .Machine$integer.max) {
-			stop("Expected population sizes must be positive integers.", call. = FALSE)
+	metadata <- preflightRmseStudy(cdmDatabasePath = cdmDatabasePath, replicateIds = replicateIds,
+		expectedTrainN = expectedTrainN, expectedTestN = expectedTestN)
+	if (is.null(sourceDirectory)) {
+		candidates <- c(file.path(getwd(), "simulation", "R"), file.path(getwd(), "R"))
+		matches <- candidates[file.exists(file.path(candidates, "run_rmse_study.R"))]
+		if (!length(matches)) {
+			stop("Specify sourceDirectory containing the simulation R scripts.", call. = FALSE)
 		}
+		sourceDirectory <- matches[1]
 	}
-	withr::local_seed(seed = as.integer(seed))
-	if (!is.character(outputDirectory) || length(outputDirectory) != 1L ||
-		is.na(outputDirectory) || !nzchar(outputDirectory) || file.exists(outputDirectory) ||
-		!dir.exists(dirname(outputDirectory))) {
-		stop("outputDirectory must be a new directory in an existing parent.", call. = FALSE)
+	sourceDirectory <- normalizePath(path = sourceDirectory, mustWork = TRUE)
+	sourcePaths <- file.path(sourceDirectory, c("run_rmse_study.R", "omop_evaluation.R",
+		"rmse_parallel_worker.R"))
+	if (!all(file.exists(sourcePaths))) {
+		stop("Coordinator, evaluator and worker source files must exist in sourceDirectory.", call. = FALSE)
 	}
-	metadata <- preflightRmseStudy(
-		cdmDatabasePath = cdmDatabasePath, replicateIds = replicateIds,
-		expectedTrainN = expectedTrainN, expectedTestN = expectedTestN
-	)
-	if (!dir.create(path = outputDirectory, showWarnings = FALSE)) {
+	if (!requireNamespace("digest", quietly = TRUE)) {
+		stop("The digest package is required for study integrity hashes.", call. = FALSE)
+	}
+	if (!resume && !dir.create(path = outputDirectory, showWarnings = FALSE)) {
 		stop("Could not create new outputDirectory.", call. = FALSE)
 	}
-	packageNames <- c(
-		"PatientLevelCausalEffect", "PatientLevelPrediction", "FeatureExtraction",
-		"DatabaseConnector", "Andromeda", "DBI", "duckdb", "dplyr", "glmnet", "withr"
-	)
+	outputDirectory <- normalizePath(path = outputDirectory, mustWork = TRUE)
+	lockPath <- file.path(outputDirectory, ".coordinator-lock")
+	if (!dir.create(path = lockPath, showWarnings = FALSE)) {
+		stop("Study is locked by another coordinator or a stale lock: ", lockPath, call. = FALSE)
+	}
+	on.exit(unlink(x = lockPath, recursive = TRUE), add = TRUE)
+	saveRDS(object = list(pid = Sys.getpid(), host = Sys.info()[["nodename"]], startedAt = startedAt),
+		file = file.path(lockPath, "owner.rds"))
+	manifestPath <- file.path(outputDirectory, "manifest.rds")
+	checkpointPath <- file.path(outputDirectory, "results.csv")
+	packageNames <- c("PatientLevelCausalEffect", "PatientLevelPrediction", "FeatureExtraction",
+		"DatabaseConnector", "Andromeda", "DBI", "duckdb", "dplyr", "glmnet", "withr", "digest")
+	settings <- withr::with_seed(seed = as.integer(seed), code = createRmseSettings())
+	resolvedPackages <- getRmseResolvedPackages(packages = packageNames)
+	manifest <- list(version = 2L, cdmDatabasePath = cdmDatabasePath,
+		databaseSha256 = digest::digest(file = cdmDatabasePath, algo = "sha256"),
+		sourceSha256 = vapply(X = sourcePaths, FUN = function(path) {
+			digest::digest(file = path, algo = "sha256")
+		}, FUN.VALUE = character(1)), replicateIds = replicateIds, seed = as.integer(seed),
+		expectedTrainN = as.integer(expectedTrainN), expectedTestN = as.integer(expectedTestN),
+		populationMetadata = metadata$populations, configurationHash = metadata$configurationHash,
+		rVersion = R.version.string, rngKind = RNGkind(), libraryPaths = .libPaths(), packages = resolvedPackages,
+		settings = settings, settingsHash = digest::digest(object = settings, algo = "sha256"))
+	if (resume) {
+		if (!file.exists(manifestPath) || !identical(readRDS(file = manifestPath), manifest)) {
+			stop("Study manifest does not match the current inputs or source files.", call. = FALSE)
+		}
+	} else {
+		writeRmseMetadata(metadata = manifest, path = manifestPath)
+		writeRmseCheckpoint(results = emptyRmseResults(), path = checkpointPath)
+	}
+	if (!file.exists(checkpointPath)) {
+		stop("Required results checkpoint is missing.", call. = FALSE)
+	}
+	schema <- emptyRmseResults()
+	classes <- vapply(X = schema, FUN = function(column) {
+		if (is.character(column)) "character" else "numeric"
+	}, FUN.VALUE = character(1))
+	results <- tryCatch(expr = suppressWarnings(utils::read.csv(file = checkpointPath, colClasses = classes,
+		stringsAsFactors = FALSE, check.names = FALSE)), error = function(error) {
+			stop("Invalid results checkpoint: ", conditionMessage(error), call. = FALSE)
+		})
+	learners <- c("S", "T", "X")
+	validateRmseResults(results = results, replicateIds = replicateIds, seed = seed,
+		expectedTrainN = expectedTrainN, expectedTestN = expectedTestN, metadata = metadata)
 	metadataPath <- file.path(outputDirectory, "reproducibility.rds")
-	packagesAtStart <- getRmsePackageVersions(packages = packageNames)
-	reproducibility <- list(
-		startedAt = startedAt, endedAt = as.POSIXct(NA, tz = "UTC"), status = "running",
-		configurationHash = metadata$configurationHash,
-		cdmDatabasePath = normalizePath(path = cdmDatabasePath, mustWork = TRUE),
-		replicateIds = replicateIds, seed = seed, expectedTrainN = expectedTrainN,
-		expectedTestN = expectedTestN, populationMetadata = metadata$populations,
-		settings = NULL, rVersion = R.version.string, platform = R.version$platform,
-		rngKind = RNGkind(), libraryPaths = .libPaths(),
-		packagesAtStart = packagesAtStart, packages = packagesAtStart
-	)
+	if (resume && !file.exists(metadataPath)) {
+		stop("Required reproducibility metadata is missing.", call. = FALSE)
+	}
+	reproducibility <- if (resume) readRDS(file = metadataPath) else list(
+		startedAt = startedAt, configurationHash = metadata$configurationHash,
+		cdmDatabasePath = cdmDatabasePath, replicateIds = replicateIds, seed = seed,
+		expectedTrainN = expectedTrainN, expectedTestN = expectedTestN,
+		populationMetadata = metadata$populations, settings = settings, rVersion = R.version.string,
+		platform = R.version$platform, rngKind = RNGkind(), libraryPaths = .libPaths(),
+		packagesAtStart = resolvedPackages, invocations = list())
+	if (!is.list(reproducibility$invocations) || is.null(reproducibility$settings) ||
+		!identical(digest::digest(object = reproducibility$settings, algo = "sha256"), manifest$settingsHash)) {
+		stop("Invalid reproducibility metadata.", call. = FALSE)
+	}
+	if (resume && reproducibility$status %in% c("completed", "completed_with_failures") &&
+		nrow(results) != length(replicateIds) * length(learners)) {
+		stop("Completed study checkpoint is missing expected rows.", call. = FALSE)
+	}
+	invocation <- length(reproducibility$invocations) + 1L
+	reproducibility$invocations[[invocation]] <- list(startedAt = startedAt,
+		endedAt = as.POSIXct(NA, tz = "UTC"), status = "running", workers = as.integer(workers),
+		threadsPerWorker = as.integer(threadsPerWorker), resume = resume, retryFailed = retryFailed)
+	reproducibility$status <- "running"
+	reproducibility$endedAt <- as.POSIXct(NA, tz = "UTC")
 	writeRmseMetadata(metadata = reproducibility, path = metadataPath)
-	metadataComplete <- FALSE
+	complete <- FALSE
 	on.exit({
-		if (!metadataComplete) {
-			reproducibility$endedAt <- Sys.time()
+		if (!complete) {
 			reproducibility$status <- "aborted"
-			tryCatch(
-				expr = {
-					reproducibility$packages <- getRmsePackageVersions(packages = packageNames)
-					writeRmseMetadata(metadata = reproducibility, path = metadataPath)
-				},
-				error = function(error) {
-					message("Could not update reproducibility metadata: ", conditionMessage(error))
-				}
-			)
+			reproducibility$endedAt <- Sys.time()
+			reproducibility$invocations[[invocation]]$status <- "aborted"
+			reproducibility$invocations[[invocation]]$endedAt <- reproducibility$endedAt
+			try(writeRmseMetadata(metadata = reproducibility, path = metadataPath), silent = TRUE)
 		}
-	}, add = TRUE)
-	settings <- createRmseSettings()
-	reproducibility$settings <- settings
-	reproducibility$packages <- getRmsePackageVersions(packages = packageNames)
-	writeRmseMetadata(metadata = reproducibility, path = metadataPath)
-	connectionDetails <- DatabaseConnector::createConnectionDetails(
-		dbms = "duckdb", server = normalizePath(path = cdmDatabasePath, mustWork = TRUE)
-	)
-	testData <- extractRmseCohort(
-		connectionDetails = connectionDetails, cohortTable = "cohort_test_shared", settings = settings
-	)
-	on.exit(Andromeda::close(testData), add = TRUE)
-	population <- dplyr::collect(x = testData@population)
-	if (nrow(population) != expectedTestN) {
-		stop("Extracted shared-test population size does not match metadata.", call. = FALSE)
-	}
-	testSeed <- metadata$populations$seed[1]
-	results <- list()
-	runReplicate <- function(replicateId) {
-		nTrain <- NA_integer_
-		trainData <- tryCatch(
-			expr = {
-				data <- extractRmseCohort(
-					connectionDetails = connectionDetails,
-					cohortTable = paste0("cohort_train_", replicateId), settings = settings
-				)
-				tryCatch(
-					expr = {
-						nTrain <- nrow(dplyr::collect(x = data@population))
-						if (nTrain != expectedTrainN) {
-							stop("Extracted training population size does not match metadata.", call. = FALSE)
-						}
-						data
-					},
-					error = function(error) {
-						Andromeda::close(data)
-						stop(error)
-					}
-				)
-			},
-			error = function(error) error
-		)
-		if (!inherits(trainData, "error")) {
-			on.exit(Andromeda::close(trainData), add = TRUE)
-		}
-		rows <- list()
-		trainIndex <- which(metadata$populations$split == "train" &
-			metadata$populations$replicate_id == replicateId)
-		trainSeed <- metadata$populations$seed[trainIndex]
-		for (learnerName in c("S", "T", "X")) {
-			fitSeed <- as.integer(seed + 3 * (replicateId - 1) + match(learnerName, c("S", "T", "X")))
-			stage <- "train_extraction"
-			result <- tryCatch(
-				expr = {
-					if (inherits(trainData, "error")) {
-						stop(trainData)
-					}
-					withr::with_seed(seed = fitSeed, code = {
-						stage <- "fit"
-						learner <- PatientLevelCausalEffect::createPlceLearner(
-							plceSettings = settings$learners[[learnerName]]
-						)
-						learner$fit(
-							data = trainData,
-							outputDirectory = file.path(outputDirectory, paste0("replicate_", replicateId), learnerName)
-						)
-						stage <- "prediction"
-						predictions <- learner$predict(data = testData, population = population)
-						stage <- "evaluation"
-						evaluateRmsePredictions(
-							predictions = predictions, population = population, cdmDatabasePath = cdmDatabasePath
-						)
-					})
-				},
-				error = function(error) error
-			)
-			if (inherits(result, "error")) {
-				row <- data.frame(
-					replicate_id = replicateId, learner = learnerName, seed = fitSeed,
-					train_population_seed = trainSeed, test_population_seed = testSeed,
-					configuration_sha256 = metadata$configurationHash,
-					n_train = nTrain,
-					n_test = nrow(population), status = "failed", failure_stage = stage,
-					error = conditionMessage(result), person_count = NA_integer_,
-					rmse = NA_real_, mae = NA_real_, mean_error = NA_real_, correlation = NA_real_
-				)
-			} else {
-				row <- data.frame(
-					replicate_id = replicateId, learner = learnerName, seed = fitSeed,
-					train_population_seed = trainSeed, test_population_seed = testSeed,
-					configuration_sha256 = metadata$configurationHash,
-					n_train = nTrain, n_test = nrow(population),
-					status = "success", failure_stage = NA_character_, error = NA_character_, result
-				)
-			}
-			rows[[length(rows) + 1L]] <- row
-		}
-		rows
-	}
+	}, add = TRUE, after = FALSE)
+	jobs <- list()
 	for (replicateId in replicateIds) {
-		results <- c(results, runReplicate(replicateId = replicateId))
-		writeRmseCheckpoint(
-			results = do.call(what = rbind, args = results),
-			path = file.path(outputDirectory, "results.csv")
-		)
+		rows <- if (is.null(results)) NULL else results[results$replicate_id == replicateId, , drop = FALSE]
+		pending <- learners[!learners %in% rows$learner]
+		if (retryFailed && !is.null(rows)) {
+			pending <- learners[learners %in% c(pending, rows$learner[rows$status == "failed"])]
+		}
+		if (length(pending)) {
+			previous <- if (is.null(rows) || !nrow(rows)) 0 else max(rows$attempt)
+			for (learner in pending) {
+				parent <- file.path(outputDirectory, paste0("replicate_", replicateId), learner)
+				if (dir.exists(parent)) {
+					entries <- list.files(path = parent, pattern = "^attempt_[0-9]+$")
+					previous <- max(c(previous, as.numeric(sub("^attempt_", "", entries))))
+				}
+			}
+			attempt <- previous + 1L
+			for (learner in pending) {
+				path <- file.path(outputDirectory, paste0("replicate_", replicateId), learner,
+					paste0("attempt_", attempt))
+				if (!dir.create(path = path, recursive = TRUE, showWarnings = FALSE)) {
+					stop("Could not reserve attempt directory: ", path, call. = FALSE)
+				}
+			}
+			jobs[[length(jobs) + 1L]] <- list(replicateId = replicateId,
+				learnerNames = pending, attempt = as.integer(attempt))
+		}
 	}
-	results <- do.call(what = rbind, args = results)
+	if (length(jobs)) {
+		threadNames <- c("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+			"VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
+		oldThreads <- Sys.getenv(x = threadNames, unset = NA_character_)
+		on.exit({
+			for (index in seq_along(threadNames)) {
+				if (is.na(oldThreads[index])) {
+					Sys.unsetenv(x = threadNames[index])
+				} else {
+					do.call(what = Sys.setenv, args = setNames(list(oldThreads[index]), threadNames[index]))
+				}
+			}
+		}, add = TRUE, after = FALSE)
+		do.call(what = Sys.setenv, args = as.list(setNames(
+			rep(as.character(threadsPerWorker), length(threadNames)), threadNames
+		)))
+		cluster <- parallel::makePSOCKcluster(names = min(as.integer(workers), length(jobs)))
+		# After an error other workers may still be busy, so do not wait for remote cleanup.
+		on.exit({
+			for (node in cluster) {
+				if (complete) {
+					try(parallel::stopCluster(cl = structure(list(node), class = class(cluster))),
+						silent = TRUE)
+				}
+				try(close(con = node$con), silent = TRUE)
+			}
+		}, add = TRUE, after = FALSE)
+		config <- list(cdmDatabasePath = cdmDatabasePath, outputDirectory = outputDirectory,
+			replicateIds = replicateIds, seed = as.integer(seed), expectedTrainN = as.integer(expectedTrainN),
+			expectedTestN = as.integer(expectedTestN), threadsPerWorker = as.integer(threadsPerWorker),
+			metadata = metadata, populationMetadata = metadata$populations,
+			configurationHash = metadata$configurationHash, sourceDirectory = sourceDirectory)
+		resolvePackages <- getRmseResolvedPackages
+		environment(resolvePackages) <- baseenv()
+		initialize <- function(paths, config, libraryPaths, packageNames, packages, settingsHash, rngKind,
+			resolvePackages) {
+			.libPaths(new = libraryPaths)
+			if (!identical(utils::head(.libPaths(), length(libraryPaths)), libraryPaths)) {
+				stop("Worker library path precedence does not match the coordinator.")
+			}
+			for (path in paths) {
+				sys.source(file = path, envir = .GlobalEnv)
+			}
+			do.call(what = RNGkind, args = as.list(rngKind))
+			config$settings <- withr::with_seed(seed = config$seed, code = createRmseSettings())
+			if (!identical(resolvePackages(packages = packageNames), packages) ||
+				!identical(digest::digest(object = config$settings, algo = "sha256"), settingsHash)) {
+				stop("Worker packages or settings do not match the manifest.")
+			}
+			config$workerId <- Sys.getpid()
+			assign(x = ".rmseWorkerState", value = initializeRmseWorker(config = config), envir = .GlobalEnv)
+			NULL
+		}
+		environment(initialize) <- globalenv()
+		closeWorker <- function() {
+			if (exists(x = ".rmseWorkerState", envir = .GlobalEnv, inherits = FALSE)) {
+				closeRmseWorker(state = get(x = ".rmseWorkerState", envir = .GlobalEnv))
+			}
+			NULL
+		}
+		environment(closeWorker) <- globalenv()
+		on.exit({
+			if (complete) {
+				try(parallel::clusterCall(cl = cluster, fun = closeWorker), silent = TRUE)
+			}
+		}, add = TRUE, after = FALSE)
+		parallel::clusterCall(cl = cluster, fun = initialize, paths = sourcePaths, config = config,
+			libraryPaths = manifest$libraryPaths, packageNames = packageNames,
+			packages = resolvedPackages, settingsHash = manifest$settingsHash, rngKind = manifest$rngKind,
+			resolvePackages = resolvePackages)
+		runJob <- function(job) {
+			runRmseReplicate(replicateId = job$replicateId, learnerNames = job$learnerNames,
+				attempt = job$attempt, state = get(x = ".rmseWorkerState", envir = .GlobalEnv))
+		}
+		environment(runJob) <- globalenv()
+		for (start in seq.int(from = 1L, to = length(jobs), by = length(cluster))) {
+			wave <- jobs[seq.int(from = start, to = min(start + length(cluster) - 1L, length(jobs)))]
+			returned <- parallel::clusterMap(cl = cluster[seq_along(wave)], fun = runJob,
+				job = wave, SIMPLIFY = FALSE)
+			for (index in seq_along(wave)) {
+				job <- wave[[index]]
+				rows <- returned[[index]]
+				if (is.list(rows) && !is.data.frame(rows)) {
+					rows <- do.call(what = rbind, args = rows)
+				}
+				if (!is.data.frame(rows) || nrow(rows) != length(job$learnerNames) ||
+					!all(c("replicate_id", "learner", "status") %in% names(rows)) ||
+					anyNA(rows[c("replicate_id", "learner", "status")]) ||
+					any(rows$replicate_id != job$replicateId) || anyDuplicated(rows$learner) ||
+					!setequal(rows$learner, job$learnerNames) ||
+					any(!rows$status %in% c("success", "failed"))) {
+					stop("Worker returned invalid learner results.", call. = FALSE)
+				}
+				rows$attempt <- job$attempt
+				validateRmseResults(results = rows, replicateIds = replicateIds, seed = seed,
+					expectedTrainN = expectedTrainN, expectedTestN = expectedTestN, metadata = metadata)
+				if (!is.null(results)) {
+					results <- results[!(results$replicate_id == job$replicateId &
+						results$learner %in% job$learnerNames), , drop = FALSE]
+				}
+				results <- rbind(results, rows)
+			}
+			results <- results[order(match(results$replicate_id, replicateIds),
+				match(results$learner, learners)), , drop = FALSE]
+			rownames(results) <- NULL
+			writeRmseCheckpoint(results = results, path = checkpointPath)
+		}
+	}
+	if (nrow(results) != length(replicateIds) * length(learners)) {
+		stop("Study did not produce all expected learner rows.", call. = FALSE)
+	}
 	reproducibility$endedAt <- Sys.time()
 	reproducibility$status <- if (any(results$status != "success")) "completed_with_failures" else "completed"
-	reproducibility$packages <- getRmsePackageVersions(packages = packageNames)
+	reproducibility$invocations[[invocation]]$endedAt <- reproducibility$endedAt
+	reproducibility$invocations[[invocation]]$status <- reproducibility$status
 	writeRmseMetadata(metadata = reproducibility, path = metadataPath)
-	metadataComplete <- TRUE
+	complete <- TRUE
 	results
 }
 
 #' Run the command-line interface and report failed learner rows
 #'
 #' @param arguments Command-line arguments.
+#' @param sourceDirectory Optional absolute simulation source directory.
 #' @return Zero for success and one if any learner failed.
-runRmseStudyCli <- function(arguments) {
-	if (length(arguments) != 2L) {
-		stop("Usage: Rscript R/run_rmse_study.R <cdm.duckdb> <new-output-directory>", call. = FALSE)
+runRmseStudyCli <- function(arguments, sourceDirectory = NULL) {
+	if (length(arguments) < 2L) {
+		stop("Usage: Rscript run_rmse_study.R <cdm.duckdb> <output> [--workers N] [--threads-per-worker N] [--resume] [--retry-failed]", call. = FALSE)
 	}
-	results <- runRmseStudy(cdmDatabasePath = arguments[[1]], outputDirectory = arguments[[2]])
+	options <- list()
+	index <- 3L
+	while (index <= length(arguments)) {
+		option <- arguments[index]
+		if (option == "--workers" && index < length(arguments) && is.null(options$workers)) {
+			index <- index + 1L
+			options$workers <- suppressWarnings(as.numeric(arguments[index]))
+		} else if (option == "--threads-per-worker" && index < length(arguments) &&
+			is.null(options$threadsPerWorker)) {
+			index <- index + 1L
+			options$threadsPerWorker <- suppressWarnings(as.numeric(arguments[index]))
+		} else if (option == "--resume" && is.null(options$resume)) {
+			options$resume <- TRUE
+		} else if (option == "--retry-failed" && is.null(options$retryFailed)) {
+			options$retryFailed <- TRUE
+		} else {
+			stop("Unknown, repeated, or incomplete CLI option: ", option, call. = FALSE)
+		}
+		index <- index + 1L
+	}
+	if (!is.null(sourceDirectory)) {
+		options$sourceDirectory <- sourceDirectory
+	}
+	results <- do.call(what = runRmseStudy, args = c(list(
+		cdmDatabasePath = arguments[[1]], outputDirectory = arguments[[2]]
+	), options))
 	if (any(results$status != "success")) {
 		message(sum(results$status != "success"), " learner runs failed; see results.csv.")
 		return(1L)
@@ -440,7 +665,13 @@ runRmseStudyCli <- function(arguments) {
 }
 
 if (sys.nframe() == 0L && !interactive()) {
-	source(file = file.path("R", "omop_evaluation.R"))
-	status <- runRmseStudyCli(arguments = commandArgs(trailingOnly = TRUE))
+	fileArgument <- grep(pattern = "^--file=", x = commandArgs(), value = TRUE)
+	sourceDirectory <- if (length(fileArgument)) {
+		dirname(normalizePath(path = sub("^--file=", "", fileArgument[1]), mustWork = TRUE))
+	} else {
+		NULL
+	}
+	status <- runRmseStudyCli(arguments = commandArgs(trailingOnly = TRUE),
+		sourceDirectory = sourceDirectory)
 	quit(save = "no", status = status)
 }
