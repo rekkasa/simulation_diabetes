@@ -100,6 +100,70 @@ training and `results.cohort_test_shared` for every fitted model's final
 evaluation. Prior HHF is intentionally retained, so configure
 `removeSubjectsWithPriorOutcome = FALSE`.
 
+## RMSE Study
+
+From `simulation/`, restore the simulation environment as above, then generate
+and materialize the dedicated study data:
+
+```sh
+Rscript R/run_study.R configuration_rmse_study.yaml
+Rscript R/run_omop_materialization.R \
+  output/primary_dgp_rmse_study_shared_test.duckdb \
+  output/primary_dgp_rmse_study_shared_test_omop.duckdb
+```
+
+This configuration retains the prototype DGP and 100,000-person pilot, but
+generates 50 training replicates of 5,000 people and one shared test population
+of 100,000. It uses a separate run name and database filename, disables the
+HTML report, and refuses to overwrite an existing raw database. Materialization
+also refuses to overwrite the destination. The pilot calibration metrics are
+still stored, but failed calibration does not stop generation; inspect them
+before interpreting results. Generation or materialization errors can leave
+partial files: inspect them and choose fresh paths rather than assuming a file
+represents a completed run.
+
+Run the analysis from `simulation/` with the required package dependencies
+installed, including PatientLevelCausalEffect, PatientLevelPrediction,
+FeatureExtraction, and DatabaseConnector:
+
+```sh
+Rscript R/run_rmse_study.R \
+  output/primary_dgp_rmse_study_shared_test_omop.duckdb \
+  output/rmse_study_results
+```
+
+The runner requires an existing CDM file and a new output directory whose parent
+already exists. It runs S, T, and X learners for replicates 1 through 50, writes
+model artifacts under `replicate_<id>/<learner>/`, and checkpoints `results.csv`
+after each replicate with one success or failure row per replicate and learner,
+including seeds, metrics, failure stages, and error messages. The file
+`reproducibility.rds` records settings, population metadata, package versions,
+and run status. Training extraction, fit, prediction, and
+evaluation failures are recorded per learner and do not stop the remaining fits;
+the command exits unsuccessfully if any learner fails.
+Setup or shared-test extraction failures stop the run; an interrupted run may
+leave partial artifacts or an incomplete `results.csv`. There is no resume option in the
+CLI, and the runner refuses an existing output directory, so use a fresh path.
+
+Analysis should extract factual baseline covariates from `cdm` and `results`,
+not simulator truth or diagnostic tables. The raw core dataset has 25 baseline
+variables and the augmented dataset adds 10 nuisance features; OMOP extraction
+does not automatically imply a one-to-one reconstruction of those raw columns.
+The runner uses gender, age, prior conditions, long-term drug exposures,
+measurement values, and visit concept counts, with a baseline window of days
+-365 through -1. It excludes concepts 45774751 and 1580747 and their descendants.
+The same extraction settings apply to train and test, retaining prior HHF. Its
+binary outcome and X-learner weighting models use the PatientLevelPrediction
+(PLP) ridge regression backend; X-learner effect models use linear regression
+with cross-validated regularization. The package also supports a glmnet outcome
+backend, but this runner does not select it for its binary models.
+
+Report per-replicate metrics and failures as well as summaries, and compare
+methods on matched successful replicates. All fits share the same test sample:
+variation across replicates reflects training-sample variability conditional on
+that sample, not independent test-sample variability. Keep test outcomes and
+truth out of training, tuning, and model selection.
+
 ## Data Boundaries
 
 - `analysis.core_dataset` contains the 25 core baseline variables, factual

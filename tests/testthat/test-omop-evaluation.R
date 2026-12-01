@@ -20,6 +20,10 @@ testthat::test_that("prediction truth joins preserve order and calculate metrics
 	result <- readPredictionTruth(predictions = predictions, population = population,
 		cdmDatabasePath = path)
 	testthat::expect_equal(result$rowId, predictions$rowId)
+	testthat::expect_equal(names(result), c("rowId", "subjectId", "indexDate", "mu0", "mu1",
+		"plce", "true_propensity", "p0", "p1", "true_cate", "plce_error"))
+	testthat::expect_equal(result$mu0, predictions$mu0)
+	testthat::expect_equal(result$mu1, predictions$mu1)
 	testthat::expect_equal(result$true_cate, c(0.2, 0.1))
 	testthat::expect_equal(result$plce_error, c(0.1, 0.1))
 	metrics <- calculateCateMetrics(predictionTruth = result)
@@ -27,6 +31,32 @@ testthat::test_that("prediction truth joins preserve order and calculate metrics
 	testthat::expect_equal(metrics$mae, 0.1)
 	testthat::expect_equal(metrics$mean_error, 0.1)
 	testthat::expect_equal(metrics$correlation, 1)
+	xPredictions <- data.frame(
+		rowId = c(12, 99), tau_0 = c(0.4, 0.1), tau_1 = c(0.2, 0.3),
+		weight = c(0.5, 0.5), plce = c(0.3, 0.2)
+	)
+	xResult <- readPredictionTruth(
+		predictions = xPredictions, population = population, cdmDatabasePath = path
+	)
+	testthat::expect_equal(names(xResult), c("rowId", "subjectId", "indexDate", "tau_0", "tau_1",
+		"weight", "plce", "true_propensity", "p0", "p1", "true_cate", "plce_error"))
+	testthat::expect_equal(xResult[names(xPredictions)], xPredictions)
+	testthat::expect_equal(xResult$true_cate, result$true_cate)
+	testthat::expect_equal(xResult$plce_error, result$plce_error)
+	testthat::expect_equal(calculateCateMetrics(predictionTruth = xResult), metrics)
+	for (column in c("tau_0", "tau_1", "weight")) {
+		invalid <- xPredictions
+		invalid[[column]][[1]] <- Inf
+		testthat::expect_error(
+			readPredictionTruth(predictions = invalid, population = population, cdmDatabasePath = path),
+			"finite"
+		)
+		invalid[[column]] <- NULL
+		testthat::expect_error(
+			readPredictionTruth(predictions = invalid, population = population, cdmDatabasePath = path),
+			"Predictions"
+		)
+	}
 	perfect <- predictions
 	perfect$plce <- result$true_cate
 	second_result <- readPredictionTruth(

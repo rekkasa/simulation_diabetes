@@ -1,0 +1,254 @@
+schema_version: 2
+dgp_name: primary_empagliflozin_sitagliptin
+dgp_version: 1.0.0
+active_profile: rmse_study
+
+profiles:
+  rmse_study:
+    pilot_n: 100000
+    train_n: 5000
+    test_n: 100000
+    replicates: 50
+
+run:
+  name: primary_dgp_rmse_study_shared_test
+  base_seed: 20261130
+  output_directory: output
+  overwrite_existing_database: false
+  stop_on_failed_calibration: false
+  store_internal_diagnostics_for: [pilot]
+
+database:
+  file_name: primary_dgp_rmse_study_shared_test.duckdb
+  schemas: [metadata, analysis, truth, diagnostics]
+
+omop:
+  index_date: "2025-01-01"
+  event_seed_offset: 100000
+
+report:
+  enabled: false
+  engine: quarto
+  template: report/diagnostics.qmd
+  output_file_suffix: pilot_diagnostics.html
+  self_contained: true
+  include_internal_diagnostics: true
+
+population:
+  baseline_window_days: 365
+  followup_days: 365
+  age:
+    beta_shape_1: 2.5
+    beta_shape_2: 2.0
+    minimum: 40
+    maximum: 90
+  sex:
+    female_probability: 0.48
+  diabetes_duration:
+    log_intercept: 2.30
+    age_z_coefficient: 0.15
+    residual_sd: 0.55
+    minimum_age_at_onset: 18
+
+liabilities:
+  order: [g, r, v, h, f, w_msk, w_care]
+  correlation:
+    - [1.00, 0.30, 0.30, 0.15, 0.15, 0.10, 0.10]
+    - [0.30, 1.00, 0.30, 0.45, 0.30, 0.10, 0.15]
+    - [0.30, 0.30, 1.00, 0.45, 0.30, 0.10, 0.15]
+    - [0.15, 0.45, 0.45, 1.00, 0.45, 0.15, 0.15]
+    - [0.15, 0.30, 0.30, 0.45, 1.00, 0.30, 0.20]
+    - [0.10, 0.10, 0.10, 0.15, 0.30, 1.00, 0.15]
+    - [0.10, 0.15, 0.15, 0.15, 0.20, 0.15, 1.00]
+
+transforms:
+  standardization:
+    age: {mean: 65.0, sd: 10.0}
+    bmi: {mean: 30.0, sd: 6.0}
+    sbp: {mean: 130.0, sd: 18.0}
+    hba1c: {mean: 7.5, sd: 1.5}
+    frailty: {mean: 0.25, sd: 0.15}
+  log_counts:
+    diabetes_duration: {offset: 1.0, mean: 2.40, sd: 0.55}
+    hhf_count: {offset: 1.0, mean: 0.30, sd: 0.60}
+    hospital_count: {offset: 1.0, mean: 0.45, sd: 0.75}
+    ed_count: {offset: 1.0, mean: 0.45, sd: 0.75}
+    glucose_class_count: {offset: 1.0, mean: 0.80, sd: 0.55}
+  hinges:
+    egfr: {moderate_threshold: 60.0, severe_threshold: 30.0, scale: 15.0}
+    sbp: {low_threshold: 100.0, high_threshold: 150.0, scale: 15.0}
+    age: {high_threshold: 75.0, scale: 10.0}
+    hhf_recency_decay_days: 90.0
+
+measurements:
+  bmi:
+    {intercept: 3.35, age_z: 0.03, age_z_squared: -0.01, female: 0.03,
+     g: 0.10, residual_sd: 0.20, lower: 18.0, upper: 55.0}
+  sbp:
+    {intercept: 130.0, age_z: 5.0, age_z_squared: -0.50, female: -2.0,
+     g: 3.0, residual_sd: 16.0, lower: 80.0, upper: 220.0}
+  hba1c:
+    {intercept: -1.00, duration_log: 0.30, g: 0.60, residual_sd: 0.50,
+     lower: 5.0, upper: 14.0}
+  egfr:
+    {intercept: 0.40, age_z: -0.45, age_z_squared: -0.05, r: 0.70,
+     residual_sd: 0.40, lower: 10.0, upper: 130.0}
+  uacr:
+    {intercept: -0.50, hba1c_z: 0.15, r: 0.80, g: 0.20,
+     cutpoints: [0.50, 1.50]}
+  frailty:
+    {intercept: -1.39, age_z: 0.50, age_z_squared: 0.05, female: 0.05,
+     f: 0.70, precision: 20.0}
+
+histories:
+  atrial_fibrillation: {intercept: -2.70, age_z: 0.50, age_z_squared: 0.10, h: 0.60}
+  coronary_artery_disease:
+    {intercept: -2.00, age_z: 0.60, age_z_squared: 0.10, female: -0.15,
+     bmi_z: 0.10, sbp_z: 0.20, v: 0.80}
+  stroke_tia: {intercept: -3.00, age_z: 0.50, sbp_z: 0.20, atrial_fibrillation: 0.80, v: 0.70}
+  peripheral_arterial_disease: {intercept: -3.00, age_z: 0.40, duration_log: 0.30, v: 0.80}
+  myocardial_infarction: {intercept: -2.00, age_z: 0.35, female: -0.20, v: 0.60}
+  prior_hf:
+    {intercept: -2.60, age_z: 0.40, h: 0.90, atrial_fibrillation: 0.40,
+     coronary_artery_disease: 0.50, myocardial_infarction: 0.60,
+     stroke_tia: 0.30, peripheral_arterial_disease: 0.30,
+     moderate_egfr_hinge: 0.35, uacr_2: 0.25, uacr_3: 0.50}
+  prior_hhf:
+    any:
+      {intercept: -1.50, h: 0.80, moderate_egfr_hinge: 0.30, uacr_2: 0.20,
+       uacr_3: 0.40, frailty_z: 0.25}
+    count:
+      {log_mean_intercept: -0.35, h: 0.50, moderate_egfr_hinge: 0.20,
+       frailty_z: 0.20, dispersion: 2.0}
+    time:
+      {log_rate_times_window_intercept: 0.50, h: 0.20,
+       moderate_egfr_hinge: 0.20, severe_egfr_hinge: 0.30,
+       frailty_z: 0.20}
+
+utilization:
+  hospital:
+    log_mean_intercept: -0.90
+    coefficients:
+      {age_z: 0.10, f: 0.30, h: 0.30, prior_hf: 0.40,
+       coronary_artery_disease: 0.20, myocardial_infarction: 0.30,
+       stroke_tia: 0.20, peripheral_arterial_disease: 0.20,
+       moderate_egfr_hinge: 0.20, severe_egfr_hinge: 0.30,
+       uacr_2: 0.10, uacr_3: 0.20, frailty_z: 0.40}
+    dispersion: 2.0
+  emergency_department:
+    any:
+      intercept: -1.00
+      coefficients:
+        {age_z: 0.05, f: 0.35, h: 0.35, prior_hf: 0.35,
+         coronary_artery_disease: 0.15, myocardial_infarction: 0.25,
+         stroke_tia: 0.25, peripheral_arterial_disease: 0.15,
+         moderate_egfr_hinge: 0.20, severe_egfr_hinge: 0.30,
+         uacr_2: 0.10, uacr_3: 0.20, frailty_z: 0.45}
+    count:
+      log_mean_intercept: 0.10
+      coefficients:
+        {age_z: 0.05, f: 0.20, h: 0.25, prior_hf: 0.25,
+         coronary_artery_disease: 0.10, myocardial_infarction: 0.15,
+         stroke_tia: 0.15, peripheral_arterial_disease: 0.10,
+         moderate_egfr_hinge: 0.10, severe_egfr_hinge: 0.20,
+         uacr_2: 0.05, uacr_3: 0.10, frailty_z: 0.25}
+      dispersion: 2.0
+
+medication_histories:
+  glucose_class_count:
+    maximum_classes: 5
+    logit_mean_intercept: -1.00
+    precision: 15.0
+    coefficients:
+      {duration_log: 0.35, hba1c_z: 0.40, g: 0.35, prior_hf: 0.15,
+       coronary_artery_disease: 0.10, myocardial_infarction: 0.10,
+       stroke_tia: 0.10, peripheral_arterial_disease: 0.10,
+       moderate_egfr_hinge: 0.10, severe_egfr_hinge: 0.15,
+       uacr_2: 0.05, uacr_3: 0.10}
+  insulin:
+    {intercept: -2.00, hba1c_z: 0.50, duration_log: 0.20,
+     class_count_log: 0.40, moderate_egfr_hinge: 0.10,
+     severe_egfr_hinge: 0.20, frailty_z: 0.20, g: 0.60}
+  loop_diuretic:
+    {intercept: -3.00, prior_hf: 1.20, hhf_any: 0.60, hhf_count: 0.30,
+     hhf_recency: 0.20, moderate_egfr_hinge: 0.20,
+     severe_egfr_hinge: 0.30, low_sbp_hinge: 0.20, frailty_z: 0.30,
+     h: 0.50}
+
+safety_histories:
+  genital_infection:
+    {intercept: -3.00, female: 0.40, hba1c_z: 0.30, bmi_z: 0.20,
+     susceptibility_sd: 1.0, susceptibility_loading: 0.60}
+  dka:
+    {intercept: -4.00, insulin: 0.80, hba1c_z: 0.30, duration_log: 0.10,
+     susceptibility_sd: 1.0, susceptibility_loading: 0.80}
+  hypotension:
+    {intercept: -3.00, low_sbp_hinge: 0.50, frailty_z: 0.50,
+     prior_hf: 0.20, moderate_egfr_hinge: 0.10, severe_egfr_hinge: 0.20,
+     uacr_2: 0.10, uacr_3: 0.20, loop_diuretic: 0.60}
+
+treatment_assignment:
+  logit_intercept: -0.20
+  coefficients:
+    {age_z: 0.15, female: 0.05, bmi_z: 0.15, sbp_z: 0.05,
+     hba1c_z: 0.10, duration_log: 0.10, prior_hf: 0.80, hhf_any: 0.40,
+     hhf_count: 0.15, hhf_recency: -0.20,
+     coronary_artery_disease: 0.35, myocardial_infarction: 0.30,
+     stroke_tia: 0.20, peripheral_arterial_disease: 0.20,
+     moderate_egfr_hinge: 0.50, severe_egfr_hinge: -0.80,
+     uacr_2: 0.20, uacr_3: 0.30, hospital_count_log: -0.15,
+     ed_count_log: -0.15, frailty_z: -0.25, insulin: -0.20,
+     class_count_log: 0.10, loop_diuretic: -0.20,
+     genital_infection: -0.50, dka: -0.50, hypotension: -0.40}
+
+comparator_risk:
+  logit_intercept: -5.40
+  coefficients:
+    {age_z: 0.30, advanced_age_hinge: 0.20, female: 0.05, bmi_z: 0.05,
+     low_sbp_hinge: 0.20, high_sbp_hinge: 0.10, hba1c_z: 0.05,
+     duration_log: 0.10, prior_hf: 1.40, hhf_any: 0.50, hhf_count: 0.20,
+     hhf_recency: 0.30, atrial_fibrillation: 0.30,
+     coronary_artery_disease: 0.30, myocardial_infarction: 0.40,
+     stroke_tia: 0.20, peripheral_arterial_disease: 0.20,
+     moderate_egfr_hinge: 0.20, severe_egfr_hinge: 0.30,
+     uacr_2: 0.15, uacr_3: 0.30, hospital_count_log: 0.10,
+     ed_count_log: 0.10, frailty_z: 0.30, insulin: 0.20,
+     class_count_log: 0.10, loop_diuretic: 0.30, hypotension: 0.20}
+
+treatment_effect:
+  log_odds_ratio: -0.2876821
+
+nuisance_features:
+  musculoskeletal:
+    names: [osteoarthritis, chronic_back_pain, orthopedic_visit, joint_imaging, physical_therapy]
+    intercepts: [-1.00, -1.20, -1.10, -1.40, -1.30]
+    loadings: [0.70, 0.65, 0.60, 0.55, 0.50]
+  routine_care_binary:
+    names: [vaccination, preventive_visit, screening]
+    intercepts: [0.20, -0.30, -0.20]
+    loadings: [0.40, 0.55, 0.50]
+  routine_care_count:
+    names: [routine_lab_order_count, minor_diagnosis_count]
+    log_mean_intercepts: [0.60, 0.80]
+    loadings: [0.35, 0.45]
+    dispersions: [3.0, 2.5]
+
+calibration_targets:
+  age_mean: {lower: 62.0, upper: 72.0}
+  female_prevalence: {lower: 0.44, upper: 0.52}
+  prior_hf_prevalence: {lower: 0.08, upper: 0.25}
+  hhf_prevalence_given_hf: {lower: 0.15, upper: 0.60}
+  treatment_prevalence: {lower: 0.35, upper: 0.65}
+  propensity_p01: {lower: 0.01, upper: 0.25}
+  propensity_p99: {lower: 0.75, upper: 0.99}
+  p0_all_mean: {lower: 0.005, upper: 0.050}
+  p0_prior_hf_mean: {lower: 0.030, upper: 0.180}
+  p0_no_prior_hf_mean: {lower: 0.002, upper: 0.040}
+  true_cate_mean: {lower: 0.001, upper: 0.030}
+  invariants:
+    require_mi_implies_cad: true
+    require_hhf_implies_prior_hf: true
+    require_zero_hhf_recency_without_hhf: true
+    require_finite_probabilities: true
+    require_positive_true_cate: true
+    require_constant_conditional_odds_ratio: true

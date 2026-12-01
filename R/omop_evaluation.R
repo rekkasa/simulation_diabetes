@@ -2,19 +2,25 @@
 
 #' Join learner predictions to simulator truth after prediction
 #'
-#' @param predictions Data frame with rowId, mu0, mu1, and plce.
+#' @param predictions Data frame with rowId and plce, plus either mu0 and mu1
+#'   or tau_0, tau_1, and weight.
 #' @param population Extracted population data frame with rowId, subjectId, indexDate.
 #' @param cdmDatabasePath Path to the materialized DuckDB database.
 #' @return A data frame in prediction order with truth values and plce_error.
 readPredictionTruth <- function(predictions, population, cdmDatabasePath) {
+	predictionColumns <- c("rowId", "mu0", "mu1", "plce")
+	if (is.data.frame(predictions) &&
+		!all(predictionColumns %in% names(predictions))) {
+		predictionColumns <- c("rowId", "tau_0", "tau_1", "weight", "plce")
+	}
 	if (!is.data.frame(predictions) ||
-		!all(c("rowId", "mu0", "mu1", "plce") %in% names(predictions)) ||
-		nrow(predictions) == 0L || anyNA(predictions[c("rowId", "mu0", "mu1", "plce")]) ||
+		!all(predictionColumns %in% names(predictions)) ||
+		nrow(predictions) == 0L || anyNA(predictions[predictionColumns]) ||
 		anyDuplicated(predictions$rowId) ||
-		!all(vapply(predictions[c("rowId", "mu0", "mu1", "plce")], is.numeric, logical(1))) ||
-		any(!is.finite(as.matrix(predictions[c("rowId", "mu0", "mu1", "plce")]))) ||
+		!all(vapply(predictions[predictionColumns], is.numeric, logical(1))) ||
+		any(!is.finite(as.matrix(predictions[predictionColumns]))) ||
 		any(predictions$rowId != floor(predictions$rowId))) {
-		stop("Predictions must have unique numeric rowId and finite mu0, mu1, and plce.", call. = FALSE)
+		stop("Predictions must have unique numeric rowId and finite learner predictions.", call. = FALSE)
 	}
 	if (!is.data.frame(population) ||
 		!all(c("rowId", "subjectId", "indexDate") %in% names(population)) ||
@@ -55,9 +61,7 @@ readPredictionTruth <- function(predictions, population, cdmDatabasePath) {
 		rowId = predictions$rowId,
 		subjectId = selected$subjectId,
 		indexDate = selected$indexDate,
-		mu0 = predictions$mu0,
-		mu1 = predictions$mu1,
-		plce = predictions$plce,
+		predictions[setdiff(predictionColumns, "rowId")],
 		true_propensity = matched$true_propensity,
 		p0 = matched$p0,
 		p1 = matched$p1,
