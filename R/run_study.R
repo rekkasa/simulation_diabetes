@@ -68,11 +68,26 @@ runStudy <- function(configurationPath = "configuration.yaml") {
 			directory,
 			paste(runId, configuration$report$output_file_suffix, sep = "_")
 		)
-		createDiagnosticsReport(
-			connection = connection,
-			populationId = pilotId,
-			outputPath = reportPath,
-			configuration = configuration
+		tryCatch(
+			expr = createDiagnosticsReport(
+				connection = connection,
+				populationId = pilotId,
+				outputPath = reportPath,
+				configuration = configuration
+			),
+			error = function(error) {
+				if (!stringr::str_detect(
+					string = conditionMessage(error),
+					pattern = "svg: Cairo-based devices are not available"
+				)) {
+					stop(error)
+				}
+				warning(
+					"Pilot diagnostics report skipped: no usable graphics device. ",
+					"Install Cairo support for R to render the report.",
+					call. = FALSE
+				)
+			}
 		)
 	}
 	if (configuration$run$stop_on_failed_calibration && !calibrationPasses(metrics)) {
