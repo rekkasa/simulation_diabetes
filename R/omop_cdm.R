@@ -4,6 +4,13 @@ createOmopTables <- function(connection) {
 	statements <- c(
 		"CREATE SCHEMA cdm",
 		"CREATE SCHEMA results",
+		"CREATE SCHEMA truth",
+		paste(
+			"CREATE TABLE truth.person_truth (person_id BIGINT NOT NULL, index_date DATE NOT NULL,",
+			"population_id VARCHAR NOT NULL, source_person_id BIGINT NOT NULL, split VARCHAR NOT NULL,",
+			"replicate_id INTEGER NOT NULL, true_propensity DOUBLE NOT NULL, p0 DOUBLE NOT NULL,",
+			"p1 DOUBLE NOT NULL, true_cate DOUBLE NOT NULL, PRIMARY KEY (person_id, index_date))"
+		),
 		paste(
 			"CREATE TABLE cdm.person (person_id BIGINT, gender_concept_id BIGINT,",
 			"year_of_birth INTEGER, month_of_birth INTEGER, day_of_birth INTEGER,",
@@ -136,7 +143,17 @@ readSimulationMaterializationData <- function(connection) {
 			"WHERE population.split IN ('train', 'test')"
 		)
 	)
-	list(people = people, events = events)
+	truth <- DBI::dbGetQuery(
+		conn = connection,
+		statement = paste(
+			"SELECT effects.population_id, effects.person_id, effects.true_propensity,",
+			"effects.p0, effects.p1, effects.true_cate, population.split, population.replicate_id",
+			"FROM truth.effects AS effects",
+			"INNER JOIN metadata.population AS population USING (population_id)",
+			"WHERE population.split IN ('train', 'test')"
+		)
+	)
+	list(people = people, events = events, truth = truth)
 }
 
 createPersonMap <- function(people, indexDate, baselineDays, followupDays) {
@@ -442,32 +459,43 @@ writeCdmCohorts <- function(connection, materialized, mapping) {
 	invisible(cohort)
 }
 
-writePrivateSubjectMap <- function(path, people, overwrite = FALSE) {
-	if (file.exists(path)) {
-		if (!overwrite) {
-			stop("Private OMOP map already exists: ", path, call. = FALSE)
-		}
-		file.remove(path)
+writeTruthPersonTable <- function(connection, people, truth) {
+	keys <- c("population_id", "person_id")
+	if (anyNA(people[keys]) || anyNA(truth[keys]) ||
+		anyDuplicated(people[keys]) || anyDuplicated(truth[keys]) ||
+		nrow(dplyr::anti_join(x = people, y = truth, by = keys)) > 0L ||
+		nrow(dplyr::anti_join(x = truth, y = people, by = keys)) > 0L) {
+		stop("Raw truth must match each materialized person exactly once.", call. = FALSE)
 	}
-	connection <- DBI::dbConnect(
-		drv = duckdb::duckdb(),
-		dbdir = path,
-		read_only = FALSE
+	joined <- dplyr::left_join(
+		x = people[, c(keys, "cdm_person_id", "index_date", "split", "replicate_id")],
+		y = truth[, c(keys, "true_propensity", "p0", "p1", "true_cate")],
+		by = keys
 	)
-	on.exit(DBI::dbDisconnect(conn = connection, shutdown = TRUE), add = TRUE)
+	result <- tibble::tibble(
+		person_id = joined$cdm_person_id,
+		index_date = joined$index_date,
+		population_id = joined$population_id,
+		source_person_id = joined$person_id,
+		split = joined$split,
+		replicate_id = joined$replicate_id,
+		true_propensity = joined$true_propensity,
+		p0 = joined$p0,
+		p1 = joined$p1,
+		true_cate = joined$true_cate
+	)
 	DBI::dbWriteTable(
 		conn = connection,
-		name = "subject_map",
-		value = people[, c("cdm_person_id", "population_id", "person_id", "split", "replicate_id", "index_date")],
-		overwrite = TRUE
+		name = DBI::Id(schema = "truth", table = "person_truth"),
+		value = result,
+		append = TRUE
 	)
-	invisible(path)
+	invisible(result)
 }
 
 materializeOmopCdm <- function(
 	rawDatabasePath,
 	cdmDatabasePath,
-	privateMapPath,
 	mappingPath = "mapping.yaml",
 	overwrite = FALSE
 ) {
@@ -507,11 +535,11 @@ materializeOmopCdm <- function(
 		materialized = materialized,
 		mapping = mapping
 	)
-	writePrivateSubjectMap(
-		path = privateMapPath,
+	writeTruthPersonTable(
+		connection = cdmConnection,
 		people = people,
-		overwrite = overwrite
+		truth = raw$truth
 	)
 	validateOmopMaterialization(connection = cdmConnection, raw = raw)
-	invisible(list(cdmDatabasePath = cdmDatabasePath, privateMapPath = privateMapPath))
+	invisible(list(cdmDatabasePath = cdmDatabasePath))
 }

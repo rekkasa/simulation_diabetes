@@ -32,8 +32,7 @@ database with:
 ```sh
 Rscript R/run_omop_materialization.R \
   output/primary_dgp_prototype.duckdb \
-  output/primary_dgp_prototype_omop.duckdb \
-  output/primary_dgp_prototype_omop_private.duckdb
+  output/primary_dgp_prototype_omop.duckdb
 ```
 
 `mapping.yaml` defines the fixed index date, cohort IDs, logical event mappings,
@@ -48,9 +47,19 @@ Subsequent materializations reuse that local cache. Delete the cache and
 increment `vocabulary.subset_version` in `mapping.yaml` after changing a
 mapping or replacing the Athena export.
 
-The CDM database contains only factual clinical events and cohort rows. The
-private sidecar contains the simulator-to-CDM subject crosswalk; simulator
-truth remains in the raw simulator database and is never copied to the CDM.
+The `cdm` and `results` schemas contain factual clinical data and cohort rows.
+The separate `truth.person_truth` schema table contains the simulator-to-CDM
+crosswalk and train/test counterfactual truth; it is not an OMOP CDM table.
+The raw simulator database retains the original `truth.effects` source.
+The schemas are a workflow boundary, not access control: anyone with file access
+can query truth. Never use truth as a covariate, cohort criterion, learner input,
+or model-selection feature.
+
+After fitting and predicting, source `R/omop_evaluation.R` and call
+`readPredictionTruth(predictions, population, cdmDatabasePath)`, where
+`population` is the collected `PlceData@population` table. Pass its result to
+`calculateCateMetrics()` for RMSE, MAE, mean error, and correlation. Extraction
+continues to use only `cdm` and `results`.
 
 For PLCE extraction, use the appropriate `results.cohort_train_<replicate>` or
 `results.cohort_test_<replicate>` table. Prior HHF is intentionally retained,
@@ -63,6 +72,8 @@ so configure `removeSubjectsWithPriorOutcome = FALSE`.
 - `analysis.augmented_dataset` additionally contains the 10 nuisance features.
 - `truth.effects` is private simulator truth and must never be supplied to a
   learner.
+- The OMOP database's `truth.person_truth` is evaluation-only and must never be
+  supplied to a learner.
 - `diagnostics` contains calibration-only internal quantities for configured
   population splits.
 - The HTML report contains private truth and internal diagnostics; it must not

@@ -16,6 +16,38 @@ validateOmopMaterialization <- function(connection, raw) {
 	if (getTableRowCount(connection = connection, schema = "cdm", table = "person") != peopleCount) {
 		stop("CDM person count does not match materialized simulation people.", call. = FALSE)
 	}
+	truth <- DBI::dbGetQuery(conn = connection, statement = "SELECT * FROM truth.person_truth")
+	people <- DBI::dbGetQuery(conn = connection, statement = "SELECT person_id FROM cdm.person")
+	if (nrow(truth) != peopleCount || anyNA(truth) ||
+		anyDuplicated(truth[c("person_id", "index_date")]) ||
+		anyDuplicated(truth$person_id) ||
+		!setequal(truth$person_id, people$person_id) ||
+		any(!truth$split %in% c("train", "test"))) {
+		stop("Truth rows must match CDM persons exactly once.", call. = FALSE)
+	}
+	values <- truth[, c("true_propensity", "p0", "p1", "true_cate")]
+	if (any(!is.finite(as.matrix(values))) ||
+		any(truth$true_propensity <= 0 | truth$true_propensity >= 1) ||
+		any(truth$p0 <= 0 | truth$p0 >= 1 | truth$p1 <= 0 | truth$p1 >= 1) ||
+		any(truth$true_cate <= 0) ||
+		any(abs(truth$true_cate - (truth$p0 - truth$p1)) > 1e-12)) {
+		stop("Truth probabilities or CATE are invalid.", call. = FALSE)
+	}
+	source <- raw$truth
+	names(source)[names(source) == "person_id"] <- "source_person_id"
+	keys <- c("population_id", "source_person_id")
+	if (anyDuplicated(source[keys]) || anyDuplicated(truth[keys]) ||
+		nrow(dplyr::anti_join(x = truth, y = source, by = keys)) > 0L ||
+		nrow(dplyr::anti_join(x = source, y = truth, by = keys)) > 0L) {
+		stop("Materialized truth does not match raw truth keys.", call. = FALSE)
+	}
+	comparison <- dplyr::inner_join(x = truth, y = source, by = keys, suffix = c("", "_raw"))
+	for (column in c("split", "replicate_id", "true_propensity", "p0", "p1", "true_cate")) {
+		if (!isTRUE(all.equal(comparison[[column]], comparison[[paste0(column, "_raw")]],
+			check.attributes = FALSE, tolerance = 0))) {
+			stop("Materialized truth differs from raw truth: ", column, call. = FALSE)
+		}
+	}
 	expectedCounts <- c(
 		condition_occurrence = sum(raw$events$event_type == "condition"),
 		measurement = sum(raw$events$event_type == "measurement"),
