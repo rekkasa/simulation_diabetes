@@ -1,5 +1,99 @@
 # OMOP CDM materialization ----------------------------------------------------
 
+log_omop_event <- function(
+	logger,
+	level,
+	event,
+	fields = list(),
+	console = TRUE,
+	required = FALSE
+) {
+	if (is.null(logger)) {
+		return(invisible(NULL))
+	}
+	log_study_event(
+		logger = logger,
+		level = level,
+		event = event,
+		fields = fields,
+		console = console,
+		required = required
+	)
+}
+
+start_omop_stage <- function(logger, stage, fields = list(), console = FALSE) {
+	if (is.null(logger)) {
+		return(proc.time()[["elapsed"]])
+	}
+	set_study_log_context(logger = logger, stage = stage, fields = fields)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "stage_started",
+		console = console
+	)
+	proc.time()[["elapsed"]]
+}
+
+complete_omop_stage <- function(logger, started, fields = list(), console = FALSE) {
+	if (is.null(logger)) {
+		return(invisible(NULL))
+	}
+	if (!is.null(logger$context)) {
+		logger$context[["component"]] <- NULL
+	}
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "stage_completed",
+		fields = c(
+			fields,
+			list(elapsed_seconds = proc.time()[["elapsed"]] - started)
+		),
+		console = console
+	)
+	invisible(NULL)
+}
+
+set_omop_component <- function(logger, component) {
+	if (is.null(logger)) {
+		return(invisible(NULL))
+	}
+	if (is.null(logger$context)) {
+		logger$context <- list()
+	}
+	logger$context[["component"]] <- component
+	invisible(NULL)
+}
+
+close_omop_connection_quietly <- function(connection, label) {
+	failure <- tryCatch(
+		expr = withCallingHandlers(
+			{
+				closeOmopDatabase(connection = connection)
+				NULL
+			},
+			warning = function(warning) invokeRestart("muffleWarning"),
+			message = function(message) invokeRestart("muffleMessage")
+		),
+		error = function(error) error
+	)
+	if (inherits(failure, "error")) {
+		tryCatch(
+			expr = cat(
+				"Failed to close the ", label, " database during cleanup: ",
+				conditionMessage(failure),
+				"\n",
+				sep = "",
+				file = stderr()
+			),
+			error = function(error) NULL
+		)
+		return(invisible(FALSE))
+	}
+	invisible(TRUE)
+}
+
 createOmopTables <- function(connection) {
 	statements <- c(
 		"CREATE SCHEMA cdm",
@@ -112,7 +206,16 @@ openOmopDatabase <- function(path, overwrite = FALSE) {
 		dbdir = path,
 		read_only = FALSE
 	)
-	createOmopTables(connection = connection)
+	tryCatch(
+		expr = createOmopTables(connection = connection),
+		error = function(error) {
+			try(
+				expr = DBI::dbDisconnect(conn = connection, shutdown = TRUE),
+				silent = TRUE
+			)
+			stop(error)
+		}
+	)
 	connection
 }
 
@@ -184,7 +287,8 @@ mapLedgerConceptIds <- function(events, mapping) {
 	)
 }
 
-writeCdmClinicalTables <- function(connection, people, ledger, mapping) {
+writeCdmClinicalTables <- function(connection, people, ledger, mapping, logger = NULL) {
+	set_omop_component(logger = logger, component = "person")
 	person <- tibble::tibble(
 		person_id = people$cdm_person_id,
 		gender_concept_id = ifelse(
@@ -209,6 +313,19 @@ writeCdmClinicalTables <- function(connection, people, ledger, mapping) {
 		ethnicity_source_value = NA_character_,
 		ethnicity_source_concept_id = 0
 	)
+	DBI::dbWriteTable(
+		conn = connection,
+		name = DBI::Id(schema = "cdm", table = "person"),
+		value = person,
+		append = TRUE
+	)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "clinical_table_written",
+		fields = list(table = "person", n_rows = nrow(person))
+	)
+	set_omop_component(logger = logger, component = "observation_period")
 	observationPeriod <- tibble::tibble(
 		observation_period_id = people$cdm_person_id,
 		person_id = people$cdm_person_id,
@@ -218,23 +335,42 @@ writeCdmClinicalTables <- function(connection, people, ledger, mapping) {
 	)
 	DBI::dbWriteTable(
 		conn = connection,
-		name = DBI::Id(schema = "cdm", table = "person"),
-		value = person,
-		append = TRUE
-	)
-	DBI::dbWriteTable(
-		conn = connection,
 		name = DBI::Id(schema = "cdm", table = "observation_period"),
 		value = observationPeriod,
 		append = TRUE
 	)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "clinical_table_written",
+		fields = list(table = "observation_period", n_rows = nrow(observationPeriod))
+	)
 
+	set_omop_component(logger = logger, component = "ledger_mapping")
+	ledgerStarted <- proc.time()[["elapsed"]]
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "ledger_mapping_started",
+		fields = list(n_events = nrow(ledger))
+	)
 	ledger <- dplyr::left_join(
 		x = ledger,
 		y = people[, c("population_id", "person_id", "cdm_person_id", "split", "replicate_id")],
 		by = c("population_id", "person_id")
 	)
 	ledger$concept_id <- mapLedgerConceptIds(events = ledger, mapping = mapping)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "ledger_mapping_completed",
+		fields = list(
+			n_events = nrow(ledger),
+			elapsed_seconds = proc.time()[["elapsed"]] - ledgerStarted
+		)
+	)
+
+	set_omop_component(logger = logger, component = "visit_occurrence")
 	visitEvents <- dplyr::filter(ledger, event_type == "visit")
 	visitEvents$visit_occurrence_id <- as.numeric(seq_len(nrow(visitEvents)))
 	visit <- tibble::tibble(
@@ -262,6 +398,12 @@ writeCdmClinicalTables <- function(connection, people, ledger, mapping) {
 		value = visit,
 		append = TRUE
 	)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "clinical_table_written",
+		fields = list(table = "visit_occurrence", n_rows = nrow(visit))
+	)
 	visitReference <- visitEvents[, c("population_id", "person_id", "event_key", "visit_occurrence_id")]
 	names(visitReference)[names(visitReference) == "event_key"] <- "visit_key"
 	ledger <- dplyr::left_join(
@@ -270,6 +412,7 @@ writeCdmClinicalTables <- function(connection, people, ledger, mapping) {
 		by = c("population_id", "person_id", "visit_key")
 	)
 
+	set_omop_component(logger = logger, component = "condition_occurrence")
 	conditionEvents <- dplyr::filter(ledger, event_type == "condition")
 	condition <- tibble::tibble(
 		condition_occurrence_id = as.numeric(seq_len(nrow(conditionEvents))),
@@ -295,7 +438,14 @@ writeCdmClinicalTables <- function(connection, people, ledger, mapping) {
 		value = condition,
 		append = TRUE
 	)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "clinical_table_written",
+		fields = list(table = "condition_occurrence", n_rows = nrow(condition))
+	)
 
+	set_omop_component(logger = logger, component = "measurement")
 	measurementEvents <- dplyr::filter(ledger, event_type == "measurement")
 	measurement <- tibble::tibble(
 		measurement_id = as.numeric(seq_len(nrow(measurementEvents))),
@@ -332,7 +482,14 @@ writeCdmClinicalTables <- function(connection, people, ledger, mapping) {
 		value = measurement,
 		append = TRUE
 	)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "clinical_table_written",
+		fields = list(table = "measurement", n_rows = nrow(measurement))
+	)
 
+	set_omop_component(logger = logger, component = "drug_exposure")
 	drugEvents <- dplyr::filter(ledger, event_type == "drug")
 	drug <- tibble::tibble(
 		drug_exposure_id = as.numeric(seq_len(nrow(drugEvents))),
@@ -365,7 +522,14 @@ writeCdmClinicalTables <- function(connection, people, ledger, mapping) {
 		value = drug,
 		append = TRUE
 	)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "clinical_table_written",
+		fields = list(table = "drug_exposure", n_rows = nrow(drug))
+	)
 
+	set_omop_component(logger = logger, component = "procedure_occurrence")
 	procedureEvents <- dplyr::filter(ledger, event_type == "procedure")
 	procedure <- tibble::tibble(
 		procedure_occurrence_id = as.numeric(seq_len(nrow(procedureEvents))),
@@ -389,13 +553,20 @@ writeCdmClinicalTables <- function(connection, people, ledger, mapping) {
 		value = procedure,
 		append = TRUE
 	)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "clinical_table_written",
+		fields = list(table = "procedure_occurrence", n_rows = nrow(procedure))
+	)
 	list(ledger = ledger, people = people, visit = visit)
 }
 
-writeCdmCohorts <- function(connection, materialized, mapping) {
+writeCdmCohorts <- function(connection, materialized, mapping, logger = NULL) {
 	ledger <- materialized$ledger
 	people <- materialized$people
 	visit <- materialized$visit
+	set_omop_component(logger = logger, component = "cohort")
 	treatmentEvents <- dplyr::filter(
 		ledger,
 		event_type == "drug" & logical_concept_key %in% c("empagliflozin", "sitagliptin")
@@ -427,6 +598,13 @@ writeCdmCohorts <- function(connection, materialized, mapping) {
 		value = cohort,
 		append = TRUE
 	)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "cohort_table_written",
+		fields = list(table = "cohort", n_rows = nrow(cohort)),
+		console = FALSE
+	)
 	for (split in unique(people$split)) {
 		for (replicateId in unique(people$replicate_id[people$split == split])) {
 			personIds <- people$cdm_person_id[
@@ -438,14 +616,31 @@ writeCdmCohorts <- function(connection, materialized, mapping) {
 			} else {
 				stringr::str_c("cohort_train_", replicateId)
 			}
+			set_omop_component(logger = logger, component = tableName)
 			DBI::dbWriteTable(
 				conn = connection,
 				name = DBI::Id(schema = "results", table = tableName),
 				value = splitCohort,
 				overwrite = TRUE
 			)
+			fields <- list(
+				table = tableName,
+				n_rows = nrow(splitCohort),
+				split = split
+			)
+			if (split != "test") {
+				fields$replicate_id <- replicateId
+			}
+			log_omop_event(
+				logger = logger,
+				level = "INFO",
+				event = "cohort_table_written",
+				fields = fields,
+				console = FALSE
+			)
 		}
 	}
+	set_omop_component(logger = logger, component = "cohort_definition")
 	definitions <- tibble::tibble(
 		cohort_definition_id = as.numeric(unlist(mapping$cohorts, use.names = FALSE)),
 		cohort_definition_name = names(mapping$cohorts),
@@ -460,6 +655,13 @@ writeCdmCohorts <- function(connection, materialized, mapping) {
 		name = DBI::Id(schema = "cdm", table = "cohort_definition"),
 		value = definitions,
 		append = TRUE
+	)
+	log_omop_event(
+		logger = logger,
+		level = "INFO",
+		event = "cohort_table_written",
+		fields = list(table = "cohort_definition", n_rows = nrow(definitions)),
+		console = FALSE
 	)
 	invisible(cohort)
 }
@@ -502,23 +704,114 @@ materializeOmopCdm <- function(
 	rawDatabasePath,
 	cdmDatabasePath,
 	mappingPath = "mapping.yaml",
-	overwrite = FALSE
+	overwrite = FALSE,
+	logger = NULL
 ) {
+	stageFields <- list()
+	started <- start_omop_stage(logger = logger, stage = "mapping")
 	mapping <- readOmopMapping(path = mappingPath)
+	complete_omop_stage(logger = logger, started = started)
+
+	started <- start_omop_stage(logger = logger, stage = "raw_open")
 	rawConnection <- DBI::dbConnect(
 		drv = duckdb::duckdb(),
 		dbdir = rawDatabasePath,
 		read_only = TRUE
 	)
-	on.exit(DBI::dbDisconnect(conn = rawConnection, shutdown = TRUE), add = TRUE)
+	cdmConnection <- NULL
+	on.exit(
+		expr = {
+			if (!is.null(cdmConnection)) {
+				close_omop_connection_quietly(
+					connection = cdmConnection,
+					label = "CDM"
+				)
+				cdmConnection <- NULL
+			}
+			if (!is.null(rawConnection)) {
+				close_omop_connection_quietly(
+					connection = rawConnection,
+					label = "raw"
+				)
+				rawConnection <- NULL
+			}
+		},
+		add = TRUE
+	)
+	complete_omop_stage(logger = logger, started = started)
+
+	started <- start_omop_stage(logger = logger, stage = "raw_metadata_validation")
 	metadata <- validateStudyPopulationMetadata(connection = rawConnection)
+	stageFields$source_run_id <- metadata$run$run_id[[1]]
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = c(
+			stageFields,
+			list(
+				configuration_sha256 = metadata$run$configuration_sha256[[1]],
+				n_populations = nrow(metadata$populations)
+			)
+		)
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "raw_data_validation",
+		fields = stageFields,
+		console = TRUE
+	)
 	validateRawOmopData(connection = rawConnection)
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = stageFields,
+		console = TRUE
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "raw_data_loading",
+		fields = stageFields,
+		console = TRUE
+	)
 	raw <- readSimulationMaterializationData(connection = rawConnection)
 	if (nrow(raw$people) == 0L) {
 		stop("Raw simulator database contains no train or test populations.", call. = FALSE)
 	}
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = c(
+			stageFields,
+			list(
+				n_people = nrow(raw$people),
+				n_events = nrow(raw$events),
+				n_truth = nrow(raw$truth)
+			)
+		),
+		console = TRUE
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "destination_open",
+		fields = stageFields,
+		console = TRUE
+	)
 	cdmConnection <- openOmopDatabase(path = cdmDatabasePath, overwrite = overwrite)
-	on.exit(closeOmopDatabase(connection = cdmConnection), add = TRUE)
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = stageFields,
+		console = TRUE
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "metadata_copy",
+		fields = stageFields
+	)
 	for (table in c("run", "population")) {
 		data <- if (table == "run") metadata$run else metadata$populations
 		DBI::dbWriteTable(
@@ -527,11 +820,39 @@ materializeOmopCdm <- function(
 			value = data
 		)
 	}
+	complete_omop_stage(logger = logger, started = started, fields = stageFields)
+
 	vocabularyDirectory <- file.path(dirname(mappingPath), mapping$vocabulary$directory)
-	writeVocabularySubset(
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "vocabulary",
+		fields = c(stageFields, list(vocabulary_directory = vocabularyDirectory)),
+		console = TRUE
+	)
+	concepts <- writeVocabularySubset(
 		connection = cdmConnection,
 		mapping = mapping,
 		vocabularyDirectory = vocabularyDirectory
+	)
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = c(
+			stageFields,
+			list(
+				vocabulary_directory = vocabularyDirectory,
+				subset_version = mapping$vocabulary$subset_version,
+				n_concepts = nrow(concepts)
+			)
+		),
+		console = TRUE
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "person_map",
+		fields = stageFields,
+		console = TRUE
 	)
 	people <- createPersonMap(
 		people = raw$people,
@@ -539,22 +860,106 @@ materializeOmopCdm <- function(
 		baselineDays = mapping$cdm$observation_baseline_days,
 		followupDays = mapping$cdm$followup_days
 	)
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = c(stageFields, list(n_people = nrow(people))),
+		console = TRUE
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "clinical_tables",
+		fields = stageFields,
+		console = TRUE
+	)
 	materialized <- writeCdmClinicalTables(
 		connection = cdmConnection,
 		people = people,
 		ledger = raw$events,
-		mapping = mapping
+		mapping = mapping,
+		logger = logger
 	)
-	writeCdmCohorts(
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = c(
+			stageFields,
+			list(
+				n_people = nrow(materialized$people),
+				n_events = nrow(materialized$ledger)
+			)
+		),
+		console = TRUE
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "cohorts",
+		fields = stageFields,
+		console = TRUE
+	)
+	cohort <- writeCdmCohorts(
 		connection = cdmConnection,
 		materialized = materialized,
-		mapping = mapping
+		mapping = mapping,
+		logger = logger
 	)
-	writeTruthPersonTable(
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = c(stageFields, list(n_rows = nrow(cohort))),
+		console = TRUE
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "truth",
+		fields = stageFields,
+		console = TRUE
+	)
+	truth <- writeTruthPersonTable(
 		connection = cdmConnection,
 		people = people,
 		truth = raw$truth
 	)
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = c(stageFields, list(n_rows = nrow(truth))),
+		console = TRUE
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "output_validation",
+		fields = stageFields,
+		console = TRUE
+	)
 	validateOmopMaterialization(connection = cdmConnection, raw = raw)
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = stageFields,
+		console = TRUE
+	)
+
+	started <- start_omop_stage(
+		logger = logger,
+		stage = "database_close",
+		fields = stageFields,
+		console = TRUE
+	)
+	closeOmopDatabase(connection = cdmConnection)
+	cdmConnection <- NULL
+	closeOmopDatabase(connection = rawConnection)
+	rawConnection <- NULL
+	complete_omop_stage(
+		logger = logger,
+		started = started,
+		fields = stageFields,
+		console = TRUE
+	)
+
 	invisible(list(cdmDatabasePath = cdmDatabasePath))
 }

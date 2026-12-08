@@ -86,6 +86,20 @@ Rscript R/run_omop_materialization.R \
 Materialization also refuses to overwrite an existing destination by default;
 choose a new destination rather than replacing an existing CDM.
 
+Every `runOmopMaterialization()` invocation creates its own log under
+`<cdm-parent>/omop_materialization_logs/<UTC timestamp>_<PID>_<counter>/run.log`
+and prints the destination database name and chosen path to stderr at startup.
+The terminal shows compact stage progress and clinical-table milestones; the
+log retains complete stage context, row counts, warnings and messages, and
+file-only cohort-table records. A successful run ends with `run_completed`; a
+materialization error ends with `run_failed` at the failing stage and, when
+available, component, and an interrupted invocation records `run_aborted` when
+possible. Logger initialization failures, such as a missing destination parent directory, stop
+the invocation before materialization and may leave no log. An abrupt
+termination can leave no terminal record, so the absence of `run_completed`
+means the run did not record completion. As before, a failed materialization can
+leave a partially created CDM database.
+
 `mapping.yaml` defines the fixed index date, cohort IDs, logical event mappings,
 and the curated standard concepts. The mapper reads the local Athena export in
 `vocabulary/`, validates every mapped concept, and writes only the study's

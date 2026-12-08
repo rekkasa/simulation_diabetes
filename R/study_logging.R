@@ -113,9 +113,23 @@ study_console_event_fields <- function(event) {
 		report_skipped = c("reason"),
 		analysis_views_completed = character(),
 		database_closed = character(),
+		stage_started = c("stage"),
+		stage_completed = c(
+			"stage",
+			"n_people",
+			"n_events",
+			"n_truth",
+			"n_concepts",
+			"n_rows",
+			"elapsed_seconds"
+		),
+		clinical_table_written = c("table", "n_rows"),
+		ledger_mapping_started = c("n_events"),
+		ledger_mapping_completed = c("n_events", "elapsed_seconds"),
 		run_completed = c("elapsed_seconds"),
 		run_failed = c(
 			"stage",
+			"component",
 			"split",
 			"replicate_id",
 			"population_id",
@@ -125,6 +139,7 @@ study_console_event_fields <- function(event) {
 		),
 		run_aborted = c(
 			"stage",
+			"component",
 			"split",
 			"replicate_id",
 			"population_id",
@@ -358,7 +373,8 @@ write_study_console_event <- function(
 	if (inherits(lines, "error")) {
 		write_study_log_stderr(
 			paste0(
-				"Study log console formatting failed: ",
+				get_invocation_label(logger = logger, capitalize = TRUE),
+				" log console formatting failed: ",
 				conditionMessage(lines),
 				"\n"
 			)
@@ -407,11 +423,27 @@ write_study_console_diagnostic <- function(text, width = 100L) {
 	invisible(NULL)
 }
 
+get_invocation_label <- function(logger, capitalize = FALSE) {
+	label <- logger$label
+	if (is.null(label) || !is.character(label) || length(label) != 1L ||
+		is.na(label) || !nzchar(label)) {
+		label <- "study"
+	}
+	if (isTRUE(capitalize)) {
+		label <- paste0(
+			toupper(substring(text = label, first = 1L, last = 1L)),
+			substring(text = label, first = 2L)
+		)
+	}
+	label
+}
+
 handle_study_log_failure <- function(logger, event, message, required) {
 	logger$active <- FALSE
 	if (isTRUE(required)) {
 		stop(
-			"Failed to write study log event '", event, "': ", message,
+			"Failed to write ", get_invocation_label(logger = logger),
+			" log event '", event, "': ", message,
 			call. = FALSE
 		)
 	}
@@ -419,7 +451,8 @@ handle_study_log_failure <- function(logger, event, message, required) {
 		logger$logging_failure_reported <- TRUE
 		write_study_console_diagnostic(
 			paste0(
-				"Study log write failed; continuing without file logging: ",
+				get_invocation_label(logger = logger, capitalize = TRUE),
+				" log write failed; continuing without file logging: ",
 				message
 			)
 		)
@@ -439,24 +472,25 @@ write_study_log_stderr <- function(text) {
 	invisible(NULL)
 }
 
-create_study_logger <- function(
+create_invocation_logger <- function(
 	output_directory,
 	run_id,
-	configuration_path,
-	database_path,
-	active_profile
+	log_subdirectory,
+	start_fields,
+	label,
+	create_parent = TRUE
 ) {
-	logsDirectory <- file.path(output_directory, "study_logs")
+	logsDirectory <- file.path(output_directory, log_subdirectory)
 	if (!dir.exists(paths = logsDirectory)) {
 		dir.create(
 			path = logsDirectory,
-			recursive = TRUE,
+			recursive = isTRUE(create_parent),
 			showWarnings = FALSE
 		)
 	}
 	if (!dir.exists(paths = logsDirectory)) {
 		stop(
-			"Could not create the study log directory: ", logsDirectory,
+			"Could not create the ", label, " log directory: ", logsDirectory,
 			call. = FALSE
 		)
 	}
@@ -474,14 +508,15 @@ create_study_logger <- function(
 		}
 		if (!dir.exists(paths = candidate)) {
 			stop(
-				"Could not reserve a study log directory: ", candidate,
+				"Could not reserve a ", label, " log directory: ", candidate,
 				call. = FALSE
 			)
 		}
 	}
 	if (is.null(invocationDirectory)) {
 		stop(
-			"Could not reserve a study log directory: log counter exhausted.",
+			"Could not reserve a ", label,
+			" log directory: log counter exhausted.",
 			call. = FALSE
 		)
 	}
@@ -504,17 +539,15 @@ create_study_logger <- function(
 			logger$start_elapsed <- proc.time()[["elapsed"]]
 			logger$active <- TRUE
 			logger$logging_failure_reported <- FALSE
+			logger$label <- label
+			fields <- start_fields
+			fields$process_id <- processId
+			fields$log_version <- 1L
 			log_study_event(
 				logger = logger,
 				level = "INFO",
 				event = "run_started",
-				fields = list(
-					configuration_path = configuration_path,
-					active_profile = active_profile,
-					database_path = database_path,
-					process_id = processId,
-					log_version = 1L
-				),
+				fields = fields,
 				console = FALSE,
 				required = TRUE
 			)
@@ -524,14 +557,74 @@ create_study_logger <- function(
 				try(close(con = connection), silent = TRUE)
 			}
 			stop(
-				"Could not initialize the study log at ", path, ": ",
+				"Could not initialize the ", label, " log at ", path, ": ",
 				conditionMessage(error),
 				call. = FALSE
 			)
 		}
 	)
+	logger
+}
+
+create_study_logger <- function(
+	output_directory,
+	run_id,
+	configuration_path,
+	database_path,
+	active_profile
+) {
+	logger <- create_invocation_logger(
+		output_directory = output_directory,
+		run_id = run_id,
+		log_subdirectory = "study_logs",
+		start_fields = list(
+			configuration_path = configuration_path,
+			active_profile = active_profile,
+			database_path = database_path
+		),
+		label = "study",
+		create_parent = TRUE
+	)
 	write_study_console_announcement(label = "Study run", value = run_id)
-	write_study_console_announcement(label = "Study log", value = path)
+	write_study_console_announcement(label = "Study log", value = logger$path)
+	logger
+}
+
+create_omop_logger <- function(
+	raw_database_path,
+	cdm_database_path,
+	mapping_path,
+	overwrite
+) {
+	parentDirectory <- dirname(cdm_database_path)
+	if (!dir.exists(paths = parentDirectory)) {
+		stop(
+			"OMOP materialization destination directory does not exist: ",
+			parentDirectory,
+			call. = FALSE
+		)
+	}
+	logger <- create_invocation_logger(
+		output_directory = parentDirectory,
+		run_id = basename(cdm_database_path),
+		log_subdirectory = "omop_materialization_logs",
+		start_fields = list(
+			raw_database_path = raw_database_path,
+			cdm_database_path = cdm_database_path,
+			mapping_path = mapping_path,
+			overwrite = overwrite
+		),
+		label = "OMOP materialization",
+		create_parent = FALSE
+	)
+	write_study_console_announcement(
+		label = "OMOP materialization run",
+		value = basename(cdm_database_path)
+	)
+	write_study_console_announcement(
+		label = "OMOP materialization log",
+		value = logger$path
+	)
 	logger
 }
 
@@ -643,7 +736,8 @@ close_study_logger <- function(logger) {
 	if (inherits(failure, "error")) {
 		write_study_console_diagnostic(
 			paste0(
-				"Failed to close the study log: ",
+				"Failed to close the ", get_invocation_label(logger = logger),
+				" log: ",
 				conditionMessage(failure)
 			)
 		)

@@ -92,7 +92,9 @@ testthat::test_that("OMOP materialization creates factual split cohorts", {
 	)
 	closeSimulationDatabase(connection = connection)
 	connection <- NULL
-	mappingPath <- file.path(simulationRoot, "mapping.yaml")
+	vocabulary <- create_omop_vocabulary_fixture()
+	on.exit(unlink(x = vocabulary$directory, recursive = TRUE), add = TRUE)
+	mappingPath <- vocabulary$mapping_path
 	sentinel_path <- tempfile(fileext = ".duckdb")
 	sentinel <- DBI::dbConnect(drv = duckdb::duckdb(), dbdir = sentinel_path)
 	DBI::dbExecute(conn = sentinel, statement = "CREATE TABLE sentinel (id INTEGER)")
