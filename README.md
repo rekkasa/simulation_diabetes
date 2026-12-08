@@ -54,6 +54,19 @@ distinct paths for each run and scenario, and enable overwrite only deliberately
 after verifying which database would be replaced. The pilot report can also be
 overwritten when its output path is reused.
 
+Every `runStudy()` invocation creates its own log under
+`<output_directory>/study_logs/<UTC timestamp>_<PID>_<counter>/run.log` and
+prints the chosen path to stderr at startup. The log records the study plan,
+database and metadata milestones, each population's start and completion,
+calibration pass/fail counts and failed targets, report status, analysis view
+creation, database closure, R warnings and messages, and the terminal
+`run_completed`, `run_failed`, or `run_aborted` event with elapsed time. Logs
+are retained across reruns and database overwrite attempts, so a refused
+overwrite still leaves a failed invocation log. Failures before the logger is
+initialized, such as an unreadable configuration, may have no log, and the
+absence of a terminal event means the run did not record completion; inspect
+the database, report, and log before retrying.
+
 ## OMOP CDM Materialization
 
 The simulator persists a factual event ledger alongside the raw analysis
