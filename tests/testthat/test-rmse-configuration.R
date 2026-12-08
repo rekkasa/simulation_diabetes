@@ -169,6 +169,91 @@ rmseCompletedResults <- function(fixture, seed = 1L) {
 	do.call(what = rbind, args = rows)
 }
 
+create_rmse_summary_worker_directory <- function() {
+	source_directory <- tempfile(pattern = "rmse-worker-stub-")
+	if (!dir.create(path = source_directory)) {
+		stop("Could not create temporary worker source directory.")
+	}
+	source_files <- c("configuration.R", "duckdb_storage.R")
+	file.copy(
+		from = file.path(rmseSourceDirectory(), source_files),
+		to = source_directory
+	)
+	runner_path <- file.path(rmseSourceDirectory(), "run_rmse_study.R")
+	writeLines(
+		text = c(
+			paste0(
+				"sys.source(file = ",
+				encodeString(x = runner_path, quote = "\""),
+				", envir = .GlobalEnv)"
+			),
+			"createRmseSettings <- function() list(stub = \"settings\")"
+		),
+		con = file.path(source_directory, "run_rmse_study.R")
+	)
+	writeLines(
+		text = character(),
+		con = file.path(source_directory, "omop_evaluation.R")
+	)
+	worker_lines <- c(
+		"initializeRmseWorker <- function(config) config",
+		"runRmseReplicate <- function(replicateId, learnerNames, attempt, state) {",
+		"  learners <- c(\"S\", \"T\", \"X\")",
+		"  failed <- replicateId == 1L & learnerNames == \"S\" & attempt == 1L",
+		"  status <- rep(\"success\", length(learnerNames))",
+		"  status[failed] <- \"failed\"",
+		"  train_row <- which(state$populationMetadata$split == \"train\" &",
+		"    state$populationMetadata$replicate_id == replicateId)",
+		"  train_seed <- state$populationMetadata$seed[train_row]",
+		"  test_seed <- state$populationMetadata$seed[",
+		"    state$populationMetadata$split == \"test\"]",
+		"  n_train <- rep(state$expectedTrainN, length(learnerNames))",
+		"  n_train[failed] <- NA_integer_",
+		"  person_count <- rep(state$expectedTestN, length(learnerNames))",
+		"  person_count[failed] <- NA_integer_",
+		"  rmse <- rep(1, length(learnerNames))",
+		"  mae <- rep(0.5, length(learnerNames))",
+		"  mean_error <- rep(0, length(learnerNames))",
+		"  correlation <- rep(0.5, length(learnerNames))",
+		"  rmse[failed] <- NA_real_",
+		"  mae[failed] <- NA_real_",
+		"  mean_error[failed] <- NA_real_",
+		"  correlation[failed] <- NA_real_",
+		"  data.frame(",
+		"    replicate_id = rep(as.integer(replicateId), length(learnerNames)),",
+		"    learner = learnerNames,",
+		"    seed = as.integer(state$seed + 3L * (replicateId - 1L) +",
+		"      match(learnerNames, learners)),",
+		"    train_population_seed = rep(as.numeric(train_seed),",
+		"      length(learnerNames)),",
+		"    test_population_seed = rep(as.numeric(test_seed),",
+		"      length(learnerNames)),",
+		"    configuration_sha256 = rep(state$configurationHash,",
+		"      length(learnerNames)),",
+		"    n_train = as.integer(n_train),",
+		"    n_test = rep(as.integer(state$expectedTestN), length(learnerNames)),",
+		"    status = status,",
+		"    failure_stage = ifelse(failed, \"fit\", NA_character_),",
+		"    error = ifelse(failed, \"first attempt failed\", NA_character_),",
+		"    person_count = as.integer(person_count),",
+		"    rmse = rmse,",
+		"    mae = mae,",
+		"    mean_error = mean_error,",
+		"    correlation = correlation,",
+		"    attempt = rep(as.integer(attempt), length(learnerNames)),",
+		"    worker_id = rep(as.integer(Sys.getpid()), length(learnerNames)),",
+		"    stringsAsFactors = FALSE",
+		"  )",
+		"}",
+		"closeRmseWorker <- function(state) invisible(NULL)"
+	)
+	writeLines(
+		text = worker_lines,
+		con = file.path(source_directory, "rmse_parallel_worker.R")
+	)
+	source_directory
+}
+
 # Preflight resolution --------------------------------------------------------
 
 testthat::test_that("preflight resolves sizes and replicates from the saved profile", {
@@ -593,7 +678,9 @@ testthat::test_that("the coordinator persists resolved inputs in a version 3 man
 			FUN.VALUE = character(1)
 		))
 	)
-	testthat::expect_true(all(c("yaml", "tibble") %in% manifest$packages$package))
+	testthat::expect_true(
+		all(c("yaml", "tibble", "readr") %in% manifest$packages$package)
+	)
 	testthat::expect_identical(
 		manifest$populationMetadata$split,
 		c("test", "train", "train", "train")
@@ -654,6 +741,10 @@ testthat::test_that("resume requires a matching version 3 manifest and completed
 		file = file.path(outputDirectory, "reproducibility.rds")
 	)
 	runner$writeRmseCheckpoint <- originalCheckpoint
+	writeLines(
+		text = "stale summary",
+		con = file.path(outputDirectory, "summary.csv")
+	)
 	resumed <- runner$runRmseStudy(
 		cdmDatabasePath = fixture$path,
 		outputDirectory = outputDirectory,
@@ -663,8 +754,35 @@ testthat::test_that("resume requires a matching version 3 manifest and completed
 	)
 	testthat::expect_identical(nrow(resumed), 9L)
 	testthat::expect_true(all(resumed$status == "success"))
+	summary <- readr::read_csv(
+		file = file.path(outputDirectory, "summary.csv"),
+		na = "NA",
+		show_col_types = FALSE
+	)
+	testthat::expect_identical(summary$learner, c("S", "T", "X"))
+	testthat::expect_identical(summary$n_selected, rep(3, 3))
+	testthat::expect_identical(summary$n_completed, rep(3, 3))
+	testthat::expect_identical(summary$n_success, rep(3, 3))
+	testthat::expect_identical(summary$n_pending, rep(0, 3))
 	reproducibility <- readRDS(file = file.path(outputDirectory, "reproducibility.rds"))
 	testthat::expect_identical(reproducibility$status, "completed")
+	manifest$sourceSha256[] <- "historical-source-hash"
+	manifest$cdmDatabasePath <- "/missing/historical-cdm.duckdb"
+	saveRDS(object = manifest, file = file.path(outputDirectory, "manifest.rds"))
+	historical_summary <- runner$summarize_existing_rmse_study(
+		output_directory = outputDirectory
+	)
+	testthat::expect_identical(historical_summary$n_completed, c(3L, 3L, 3L))
+	testthat::expect_error(
+		runner$runRmseStudy(
+			cdmDatabasePath = fixture$path,
+			outputDirectory = outputDirectory,
+			workers = 1L,
+			resume = TRUE,
+			sourceDirectory = rmseSourceDirectory()
+		),
+		"Study manifest does not match the current inputs or source files"
+	)
 	mismatchedDirectory <- tempfile(pattern = "rmse-mismatch-")
 	dir.create(path = mismatchedDirectory)
 	on.exit(unlink(x = mismatchedDirectory, recursive = TRUE), add = TRUE)
@@ -712,4 +830,110 @@ testthat::test_that("preflight failure happens before creating a new output dire
 		"Required results cohort table is missing: results.cohort_test_shared"
 	)
 	testthat::expect_false(dir.exists(paths = outputDirectory))
+})
+
+testthat::test_that("summary updates follow coordinator checkpoint waves and retries", {
+	testthat::skip_if_not_installed("duckdb")
+	fixture <- createRmseFixture()
+	on.exit(unlink(x = fixture$path), add = TRUE)
+	source_directory <- create_rmse_summary_worker_directory()
+	on.exit(unlink(x = source_directory, recursive = TRUE), add = TRUE)
+	runner <- newRmseRunner()
+	runner$createRmseSettings <- function() list(stub = "settings")
+	original_writer <- runner$write_rmse_summary
+	wave_summaries <- list()
+	runner$write_rmse_summary <- function(summary, path) {
+		wave_summaries[[length(wave_summaries) + 1L]] <<- summary
+		original_writer(summary = summary, path = path)
+	}
+	output_directory <- tempfile(pattern = "rmse-summary-waves-")
+	on.exit(unlink(x = output_directory, recursive = TRUE), add = TRUE)
+	first_run <- runner$runRmseStudy(
+		cdmDatabasePath = fixture$path,
+		outputDirectory = output_directory,
+		workers = 1L,
+		sourceDirectory = source_directory
+	)
+	testthat::expect_identical(nrow(first_run), 9L)
+	testthat::expect_length(wave_summaries, 4L)
+	testthat::expect_identical(wave_summaries[[1]]$n_completed, rep(0L, 3L))
+	testthat::expect_identical(wave_summaries[[2]]$n_completed, rep(1L, 3L))
+	testthat::expect_identical(wave_summaries[[3]]$n_completed, rep(2L, 3L))
+	testthat::expect_identical(wave_summaries[[4]]$n_completed, rep(3L, 3L))
+	testthat::expect_identical(wave_summaries[[4]]$n_failed, c(1L, 0L, 0L))
+	testthat::expect_identical(wave_summaries[[4]]$n_pending, rep(0L, 3L))
+	retry_summaries <- list()
+	runner$write_rmse_summary <- function(summary, path) {
+		retry_summaries[[length(retry_summaries) + 1L]] <<- summary
+		original_writer(summary = summary, path = path)
+	}
+	retried <- runner$runRmseStudy(
+		cdmDatabasePath = fixture$path,
+		outputDirectory = output_directory,
+		workers = 1L,
+		resume = TRUE,
+		retryFailed = TRUE,
+		sourceDirectory = source_directory
+	)
+	testthat::expect_identical(nrow(retried), 9L)
+	testthat::expect_length(retry_summaries, 2L)
+	testthat::expect_identical(retry_summaries[[1]]$n_failed, c(1L, 0L, 0L))
+	testthat::expect_identical(retry_summaries[[2]]$n_failed, rep(0L, 3L))
+	testthat::expect_identical(retry_summaries[[2]]$n_success, rep(3L, 3L))
+	testthat::expect_identical(retry_summaries[[2]]$n_pending, rep(0L, 3L))
+	testthat::expect_equal(retry_summaries[[2]]$rmse_mean[1], 1)
+	testthat::expect_equal(
+		retried$attempt[retried$replicate_id == 1L & retried$learner == "S"],
+		2
+	)
+	testthat::expect_identical(
+		nrow(retried[retried$replicate_id == 1L & retried$learner == "S", ]),
+		1L
+	)
+})
+
+testthat::test_that("summary write failure leaves checkpoint and aborts invocation", {
+	testthat::skip_if_not_installed("duckdb")
+	fixture <- createRmseFixture()
+	on.exit(unlink(x = fixture$path), add = TRUE)
+	source_directory <- create_rmse_summary_worker_directory()
+	on.exit(unlink(x = source_directory, recursive = TRUE), add = TRUE)
+	runner <- newRmseRunner()
+	runner$createRmseSettings <- function() list(stub = "settings")
+	original_writer <- runner$write_rmse_summary
+	write_count <- 0L
+	runner$write_rmse_summary <- function(summary, path) {
+		write_count <<- write_count + 1L
+		if (write_count == 2L) {
+			stop("forced summary write failure", call. = FALSE)
+		}
+		original_writer(summary = summary, path = path)
+	}
+	output_directory <- tempfile(pattern = "rmse-summary-abort-")
+	on.exit(unlink(x = output_directory, recursive = TRUE), add = TRUE)
+	testthat::expect_error(
+		runner$runRmseStudy(
+			cdmDatabasePath = fixture$path,
+			outputDirectory = output_directory,
+			workers = 1L,
+			sourceDirectory = source_directory
+		),
+		"forced summary write failure"
+	)
+	checkpoint <- runner$read_rmse_checkpoint(
+		path = file.path(output_directory, "results.csv")
+	)
+	testthat::expect_identical(nrow(checkpoint), 3L)
+	testthat::expect_identical(
+		readRDS(file = file.path(output_directory, "reproducibility.rds"))$status,
+		"aborted"
+	)
+	testthat::expect_false(
+		dir.exists(file.path(output_directory, ".coordinator-lock"))
+	)
+	rebuilt <- runner$summarize_existing_rmse_study(
+		output_directory = output_directory
+	)
+	testthat::expect_identical(rebuilt$n_completed, rep(1L, 3L))
+	testthat::expect_identical(rebuilt$n_pending, rep(2L, 3L))
 })

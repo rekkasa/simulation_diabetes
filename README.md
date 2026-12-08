@@ -164,7 +164,7 @@ saved configuration even if the YAML file has since changed.
 
 Run the analysis from `simulation/` with the required package dependencies
 installed, including PatientLevelCausalEffect, PatientLevelPrediction,
-FeatureExtraction, and DatabaseConnector:
+FeatureExtraction, DatabaseConnector, and `readr`:
 
 ```sh
 Rscript R/run_rmse_study.R \
@@ -227,12 +227,51 @@ current database, study inputs, source files, R version, and library paths.
 Manifests written by this runner use version 3. A study created by the previous
 version-2 runner cannot be resumed with the changed source and manifest format;
 continue it with its original code or rerun it into a new output directory.
+For a version-3 study, resume also requires the source files recorded in its
+manifest; use the original source to continue an older run.
 Preserve the output and metadata: interrupted work can leave partial attempt
 directories, and subsequent attempts use new directories rather than replacing
 them. If a worker process dies, the coordinator stops without committing its
 current wave. A surviving worker may continue its current task briefly after
 the coordinator exits; check for remaining worker processes before resuming.
 Inspect errors and checkpoints before retrying.
+
+The coordinator writes `summary.csv` beside the detailed `results.csv`. It has
+one row per learner (`S`, `T`, `X`) and these columns, in order:
+`learner`, `n_selected`, `n_completed`, `n_success`, `n_failed`, `n_pending`,
+`n_correlation`, `rmse_mean`, `rmse_sd`, `mae_mean`, `mae_sd`,
+`mean_error_mean`, `mean_error_sd`, `correlation_mean`, and
+`correlation_sd`. Selected counts use the replicate IDs saved in the manifest;
+completed counts include successes and failures, and pending counts are
+selected IDs without a checkpoint row. Metric means are arithmetic means of
+successful replication-level metrics, and SDs are sample standard deviations
+across those rows. Correlation statistics use only defined correlations;
+`n_correlation` reports their usable count. Missing means and SDs are written as
+`NA` when no values or fewer than two values are available, respectively.
+Failures never contribute metrics.
+
+The summary is refreshed after each committed worker wave and rebuilt from
+`results.csv` when a run is resumed. The detailed checkpoint remains authoritative
+and contains the replication-level values and failure information. The two CSVs
+are replaced atomically one at a time, so an interruption between replacements
+can leave a stale summary until resume or explicit regeneration.
+
+Use the summary-only command to rebuild it without opening the historical CDM or
+starting learners:
+
+```sh
+Rscript R/run_rmse_study.R --summarize-existing output/rmse_study_results
+```
+
+This command requires a valid version-3 `manifest.rds` and `results.csv`. It
+validates saved population provenance and every checkpoint row, then exits
+successfully when the summary is written, including for partial checkpoints or
+checkpoints with learner failures. It uses the same `.coordinator-lock` as a
+normal run and will not proceed while another coordinator owns the directory;
+the lock cleanup guidance below applies to it as well. Summary regeneration does
+not check historical source hashes, so an older version-3 study can be
+summarized with the current runner even when it cannot be resumed without its
+original source.
 
 Only one coordinator can use an output directory at a time. The coordinator
 creates `.coordinator-lock` and removes it on normal cleanup. A lock left by an
@@ -259,11 +298,11 @@ binary outcome and X-learner weighting models use the PatientLevelPrediction
 with cross-validated regularization. The package also supports a glmnet outcome
 backend, but this runner does not select it for its binary models.
 
-Report per-replicate metrics and failures as well as summaries, and compare
-methods on matched successful replicates. All fits share the same test sample:
-variation across replicates reflects training-sample variability conditional on
-that sample, not independent test-sample variability. Keep test outcomes and
-truth out of training, tuning, and model selection.
+Compare learners using matched successful replication rows in `results.csv`;
+per-learner averages are not paired comparisons. All fits share the same test
+sample, so across-replication variation is conditional on that sample and does
+not measure independent test-sample variability. Keep test outcomes and truth
+out of training, tuning, and model selection.
 
 ## Data Boundaries
 

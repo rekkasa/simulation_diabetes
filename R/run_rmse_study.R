@@ -411,6 +411,400 @@ validateRmseResults <- function(results, replicateIds, seed, expectedTrainN, exp
 	invisible(NULL)
 }
 
+#' Summarize one RMSE metric across successful replications
+#'
+#' @param values Numeric metric values, with missing correlations allowed.
+#' @return A list with the usable count, arithmetic mean, and sample SD.
+summarize_rmse_metric <- function(values) {
+	values <- values[!is.na(x = values)]
+	value_count <- as.integer(x = length(x = values))
+	value_mean <- if (value_count > 0L) mean(x = values) else NA_real_
+	value_sd <- if (value_count > 1L) stats::sd(x = values) else NA_real_
+	list(n = value_count, mean = value_mean, sd = value_sd)
+}
+
+#' Aggregate validated RMSE result rows by learner
+#'
+#' @param results Validated checkpoint rows.
+#' @param replicate_ids Selected training replicate identifiers.
+#' @return One summary row for each of S, T, and X.
+summarize_rmse_results <- function(results, replicate_ids) {
+	if (!is.numeric(x = replicate_ids) || length(x = replicate_ids) == 0L ||
+		!is.null(x = dim(x = replicate_ids)) || anyNA(x = replicate_ids) ||
+		any(x = !is.finite(x = replicate_ids)) ||
+		any(x = replicate_ids < 1) ||
+		any(x = replicate_ids != floor(x = replicate_ids)) ||
+		any(x = replicate_ids > .Machine$integer.max) ||
+		anyDuplicated(x = replicate_ids)) {
+		stop(
+			"replicate_ids must be unique positive whole numbers.",
+			call. = FALSE
+		)
+	}
+	learners <- c("S", "T", "X")
+	summary <- tibble::tibble(
+		learner = learners,
+		n_selected = rep.int(
+			x = as.integer(x = length(x = replicate_ids)),
+			times = 3L
+		),
+		n_completed = integer(length = length(x = learners)),
+		n_success = integer(length = length(x = learners)),
+		n_failed = integer(length = length(x = learners)),
+		n_pending = integer(length = length(x = learners)),
+		n_correlation = integer(length = length(x = learners)),
+		rmse_mean = rep(x = NA_real_, times = 3L),
+		rmse_sd = rep(x = NA_real_, times = 3L),
+		mae_mean = rep(x = NA_real_, times = 3L),
+		mae_sd = rep(x = NA_real_, times = 3L),
+		mean_error_mean = rep(x = NA_real_, times = 3L),
+		mean_error_sd = rep(x = NA_real_, times = 3L),
+		correlation_mean = rep(x = NA_real_, times = 3L),
+		correlation_sd = rep(x = NA_real_, times = 3L)
+	)
+	metric_columns <- list(
+		rmse = c("rmse_mean", "rmse_sd"),
+		mae = c("mae_mean", "mae_sd"),
+		mean_error = c("mean_error_mean", "mean_error_sd"),
+		correlation = c("correlation_mean", "correlation_sd")
+	)
+	for (index in seq_along(along.with = learners)) {
+		learner_rows <- results[
+			results$learner == learners[index],
+			,
+			drop = FALSE
+		]
+		success_rows <- learner_rows[
+			learner_rows$status == "success",
+			,
+			drop = FALSE
+		]
+		summary$n_completed[index] <- as.integer(x = nrow(x = learner_rows))
+		summary$n_success[index] <- as.integer(
+			x = sum(x = learner_rows$status == "success")
+		)
+		summary$n_failed[index] <- as.integer(
+			x = sum(x = learner_rows$status == "failed")
+		)
+		summary$n_pending[index] <- as.integer(
+			x = length(x = replicate_ids) - nrow(x = learner_rows)
+		)
+		for (metric in names(x = metric_columns)) {
+			metric_summary <- summarize_rmse_metric(
+				values = success_rows[[metric]]
+			)
+			summary[[metric_columns[[metric]][1]]][index] <- metric_summary$mean
+			summary[[metric_columns[[metric]][2]]][index] <- metric_summary$sd
+			if (metric == "correlation") {
+				summary$n_correlation[index] <- metric_summary$n
+			}
+		}
+	}
+	summary
+}
+
+#' Read an RMSE checkpoint with explicit, stable column types
+#'
+#' @param path Existing checkpoint CSV path.
+#' @return A plain data frame with the persisted results schema.
+read_rmse_checkpoint <- function(path) {
+	expected_names <- names(x = emptyRmseResults())
+	column_types <- readr::cols(
+		.default = readr::col_double(),
+		learner = readr::col_character(),
+		configuration_sha256 = readr::col_character(),
+		status = readr::col_character(),
+		failure_stage = readr::col_character(),
+		error = readr::col_character()
+	)
+	parsed <- tryCatch(
+		expr = suppressWarnings(readr::read_csv(
+			file = path,
+			col_types = column_types,
+			na = "NA",
+			name_repair = "minimal",
+			trim_ws = FALSE,
+			num_threads = 1L,
+			progress = FALSE,
+			show_col_types = FALSE
+		)),
+		error = function(error) {
+			stop(
+				"Invalid results checkpoint: ", conditionMessage(error),
+				call. = FALSE
+			)
+		}
+	)
+	if (!identical(names(x = parsed), expected_names)) {
+		stop(
+			"Invalid results checkpoint: column names or order do not match schema.",
+			call. = FALSE
+		)
+	}
+	parse_problems <- readr::problems(x = parsed)
+	if (nrow(x = parse_problems) > 0L) {
+		stop(
+			"Invalid results checkpoint: one or more fields could not be parsed.",
+			call. = FALSE
+		)
+	}
+	plain_results <- as.data.frame(x = parsed, optional = TRUE)
+	rownames(x = plain_results) <- NULL
+	plain_results
+}
+
+#' Atomically write the derived RMSE summary
+#'
+#' @param summary Summary data frame in the documented schema.
+#' @param path Destination summary CSV path.
+#' @return Invisibly returns the destination path.
+write_rmse_summary <- function(summary, path) {
+	temporary <- tempfile(
+		pattern = ".summary-",
+		tmpdir = dirname(path = path),
+		fileext = ".csv"
+	)
+	on.exit(expr = unlink(x = temporary), add = TRUE)
+	tryCatch(
+		expr = readr::write_csv(x = summary, file = temporary, na = "NA"),
+		error = function(error) {
+			stop(
+				"Could not atomically replace RMSE summary: ", path, ": ",
+				conditionMessage(error),
+				call. = FALSE
+			)
+		}
+	)
+	renamed <- tryCatch(
+		expr = suppressWarnings(file.rename(from = temporary, to = path)),
+		error = function(error) {
+			stop(
+				"Could not atomically replace RMSE summary: ", path, ": ",
+				conditionMessage(error),
+				call. = FALSE
+			)
+		}
+	)
+	if (!isTRUE(x = renamed)) {
+		stop(
+			"Could not atomically replace RMSE summary: ", path,
+			call. = FALSE
+		)
+	}
+	invisible(x = path)
+}
+
+#' Acquire the exclusive RMSE coordinator directory lock
+#'
+#' @param output_directory Existing normalized study directory.
+#' @param started_at Invocation start time.
+#' @return The created lock directory path.
+acquire_rmse_lock <- function(output_directory, started_at) {
+	lock_path <- file.path(output_directory, ".coordinator-lock")
+	if (!dir.create(path = lock_path, showWarnings = FALSE)) {
+		stop(
+			"Study is locked by another coordinator or a stale lock: ", lock_path,
+			call. = FALSE
+		)
+	}
+	tryCatch(
+		expr = saveRDS(
+			object = list(
+				pid = Sys.getpid(),
+				host = Sys.info()[["nodename"]],
+				startedAt = started_at
+			),
+			file = file.path(lock_path, "owner.rds")
+		),
+		error = function(error) {
+			unlink(x = lock_path, recursive = TRUE)
+			stop(error)
+		}
+	)
+	lock_path
+}
+
+#' Validate saved version-3 manifest fields needed for RMSE aggregation
+#'
+#' @param manifest Saved study manifest.
+#' @return Validated fields mapped to the result validator's input shape.
+validate_summary_manifest <- function(manifest) {
+	invalid_manifest <- function(field) {
+		stop(
+			"Invalid or unsupported RMSE summary manifest: ", field,
+			call. = FALSE
+		)
+	}
+	if (!is.list(x = manifest)) {
+		invalid_manifest(field = "manifest must be an R list")
+	}
+	if (!identical(x = manifest$version, y = 3L)) {
+		invalid_manifest(field = "version must be 3")
+	}
+	valid_whole_number <- function(value, positive = TRUE) {
+		is.numeric(x = value) && length(x = value) == 1L &&
+			is.null(x = dim(x = value)) && !is.na(x = value) &&
+			is.finite(x = value) &&
+			(!positive || value >= 1) && value == floor(x = value) &&
+			value <= .Machine$integer.max
+	}
+	replicate_ids <- manifest$replicateIds
+	if (!is.numeric(x = replicate_ids) || length(x = replicate_ids) == 0L ||
+		!is.null(x = dim(x = replicate_ids)) || anyNA(x = replicate_ids) ||
+		any(x = !is.finite(x = replicate_ids)) ||
+		any(x = replicate_ids < 1) ||
+		any(x = replicate_ids != floor(x = replicate_ids)) ||
+		any(x = replicate_ids > .Machine$integer.max) ||
+		anyDuplicated(x = replicate_ids)) {
+		invalid_manifest(
+			field = "replicateIds must be unique positive whole numbers"
+		)
+	}
+	seed <- manifest$seed
+	if (!valid_whole_number(value = seed)) {
+		invalid_manifest(field = "seed must be a positive whole number")
+	}
+	expected_train_n <- manifest$expectedTrainN
+	if (!valid_whole_number(value = expected_train_n)) {
+		invalid_manifest(
+			field = "expectedTrainN must be a positive whole number"
+		)
+	}
+	expected_test_n <- manifest$expectedTestN
+	if (!valid_whole_number(value = expected_test_n)) {
+		invalid_manifest(
+			field = "expectedTestN must be a positive whole number"
+		)
+	}
+	if (seed + 3 * max(x = replicate_ids) > .Machine$integer.max) {
+		invalid_manifest(
+			field = "seed and replicateIds exceed the learner seed range"
+		)
+	}
+	configuration_hash <- manifest$configurationHash
+	if (!is.character(x = configuration_hash) ||
+		length(x = configuration_hash) != 1L || is.na(x = configuration_hash) ||
+		!grepl(pattern = "^[[:xdigit:]]{64}$", x = configuration_hash)) {
+		invalid_manifest(
+			field = "configurationHash must be 64 hexadecimal characters"
+		)
+	}
+	populations <- manifest$populationMetadata
+	population_fields <- c("split", "replicate_id", "seed")
+	if (!is.data.frame(x = populations) ||
+		!all(x = population_fields %in% names(x = populations))) {
+		invalid_manifest(
+			field = "populationMetadata is missing required columns"
+		)
+	}
+	if (!is.character(x = populations$split) ||
+		anyNA(x = populations$split) ||
+		!is.numeric(x = populations$replicate_id) ||
+		anyNA(x = populations$replicate_id) ||
+		any(x = !is.finite(x = populations$replicate_id)) ||
+		any(x = populations$replicate_id < 0) ||
+		any(x = populations$replicate_id !=
+			floor(x = populations$replicate_id)) ||
+		any(x = populations$replicate_id > .Machine$integer.max) ||
+		!is.numeric(x = populations$seed) ||
+		anyNA(x = populations$seed) ||
+		any(x = !is.finite(x = populations$seed)) ||
+		any(x = populations$seed < 1) ||
+		any(x = populations$seed != floor(x = populations$seed)) ||
+		any(x = populations$seed > .Machine$integer.max)) {
+		invalid_manifest(
+			field = "populationMetadata contains invalid split, IDs, or seeds"
+		)
+	}
+	test_rows <- populations$split == "test"
+	train_rows <- populations$split == "train"
+	if (nrow(x = populations) != length(x = replicate_ids) + 1L ||
+		sum(x = test_rows) != 1L ||
+		sum(x = train_rows) != length(x = replicate_ids) ||
+		any(x = !(test_rows | train_rows)) ||
+		populations$replicate_id[test_rows] != 0 ||
+		anyDuplicated(x = populations$replicate_id[test_rows]) ||
+		anyDuplicated(x = populations$replicate_id[train_rows]) ||
+		!setequal(
+			x = populations$replicate_id[train_rows],
+			y = replicate_ids
+		)) {
+		invalid_manifest(
+			field = "populationMetadata rows do not match selected IDs"
+		)
+	}
+	list(
+		replicate_ids = as.integer(replicate_ids),
+		seed = as.integer(seed),
+		expected_train_n = as.integer(expected_train_n),
+		expected_test_n = as.integer(expected_test_n),
+		metadata = list(
+			populations = populations,
+			configurationHash = configuration_hash
+		)
+	)
+}
+
+#' Regenerate a summary from a saved version-3 RMSE study
+#'
+#' @param output_directory Existing study output directory.
+#' @return The summary data frame, invisibly.
+summarize_existing_rmse_study <- function(output_directory) {
+	if (!is.character(x = output_directory) ||
+		length(x = output_directory) != 1L ||
+		is.na(x = output_directory) || !nzchar(x = output_directory) ||
+		!dir.exists(paths = output_directory)) {
+		stop(
+			"output_directory must name an existing study directory.",
+			call. = FALSE
+		)
+	}
+	if (!requireNamespace(package = "readr", quietly = TRUE)) {
+		stop(
+			"The readr package is required to summarize RMSE studies.",
+			call. = FALSE
+		)
+	}
+	output_directory <- normalizePath(path = output_directory, mustWork = TRUE)
+	lock_path <- acquire_rmse_lock(
+		output_directory = output_directory,
+		started_at = Sys.time()
+	)
+	on.exit(expr = unlink(x = lock_path, recursive = TRUE), add = TRUE)
+	manifest_path <- file.path(output_directory, "manifest.rds")
+	manifest <- tryCatch(
+		expr = suppressWarnings(readRDS(file = manifest_path)),
+		error = function(error) {
+			stop(
+				"Invalid or unsupported RMSE summary manifest: could not read ",
+				"manifest.rds: ", conditionMessage(error),
+				call. = FALSE
+			)
+		}
+	)
+	validated_manifest <- validate_summary_manifest(manifest = manifest)
+	results <- read_rmse_checkpoint(
+		path = file.path(output_directory, "results.csv")
+	)
+	validateRmseResults(
+		results = results,
+		replicateIds = validated_manifest$replicate_ids,
+		seed = validated_manifest$seed,
+		expectedTrainN = validated_manifest$expected_train_n,
+		expectedTestN = validated_manifest$expected_test_n,
+		metadata = validated_manifest$metadata
+	)
+	summary <- summarize_rmse_results(
+		results = results,
+		replicate_ids = validated_manifest$replicate_ids
+	)
+	write_rmse_summary(
+		summary = summary,
+		path = file.path(output_directory, "summary.csv")
+	)
+	invisible(x = summary)
+}
+
 #' Run a resumable shared-test RMSE study in independent processes
 #'
 #' @param cdmDatabasePath Existing materialized database.
@@ -491,22 +885,23 @@ runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = NULL,
 	if (!requireNamespace("digest", quietly = TRUE)) {
 		stop("The digest package is required for study integrity hashes.", call. = FALSE)
 	}
+	if (!requireNamespace(package = "readr", quietly = TRUE)) {
+		stop("The readr package is required to process study checkpoints.", call. = FALSE)
+	}
 	if (!resume && !dir.create(path = outputDirectory, showWarnings = FALSE)) {
 		stop("Could not create new outputDirectory.", call. = FALSE)
 	}
 	outputDirectory <- normalizePath(path = outputDirectory, mustWork = TRUE)
-	lockPath <- file.path(outputDirectory, ".coordinator-lock")
-	if (!dir.create(path = lockPath, showWarnings = FALSE)) {
-		stop("Study is locked by another coordinator or a stale lock: ", lockPath, call. = FALSE)
-	}
+	lockPath <- acquire_rmse_lock(
+		output_directory = outputDirectory,
+		started_at = startedAt
+	)
 	on.exit(unlink(x = lockPath, recursive = TRUE), add = TRUE)
-	saveRDS(object = list(pid = Sys.getpid(), host = Sys.info()[["nodename"]], startedAt = startedAt),
-		file = file.path(lockPath, "owner.rds"))
 	manifestPath <- file.path(outputDirectory, "manifest.rds")
 	checkpointPath <- file.path(outputDirectory, "results.csv")
 	packageNames <- c("PatientLevelCausalEffect", "PatientLevelPrediction", "FeatureExtraction",
 		"DatabaseConnector", "Andromeda", "DBI", "duckdb", "dplyr", "glmnet", "withr", "digest",
-		"yaml", "tibble")
+		"yaml", "tibble", "readr")
 	settings <- withr::with_seed(seed = as.integer(seed), code = createRmseSettings())
 	resolvedPackages <- getRmseResolvedPackages(packages = packageNames)
 	manifest <- list(version = 3L, cdmDatabasePath = cdmDatabasePath,
@@ -531,14 +926,7 @@ runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = NULL,
 	if (!file.exists(checkpointPath)) {
 		stop("Required results checkpoint is missing.", call. = FALSE)
 	}
-	schema <- emptyRmseResults()
-	classes <- vapply(X = schema, FUN = function(column) {
-		if (is.character(column)) "character" else "numeric"
-	}, FUN.VALUE = character(1))
-	results <- tryCatch(expr = suppressWarnings(utils::read.csv(file = checkpointPath, colClasses = classes,
-		stringsAsFactors = FALSE, check.names = FALSE)), error = function(error) {
-			stop("Invalid results checkpoint: ", conditionMessage(error), call. = FALSE)
-		})
+	results <- read_rmse_checkpoint(path = checkpointPath)
 	learners <- c("S", "T", "X")
 	validateRmseResults(results = results, replicateIds = replicateIds, seed = seed,
 		expectedTrainN = expectedTrainN, expectedTestN = expectedTestN, metadata = metadata)
@@ -580,6 +968,14 @@ runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = NULL,
 			try(writeRmseMetadata(metadata = reproducibility, path = metadataPath), silent = TRUE)
 		}
 	}, add = TRUE, after = FALSE)
+	initial_summary <- summarize_rmse_results(
+		results = results,
+		replicate_ids = replicateIds
+	)
+	write_rmse_summary(
+		summary = initial_summary,
+		path = file.path(outputDirectory, "summary.csv")
+	)
 	jobs <- list()
 	for (replicateId in replicateIds) {
 		rows <- if (is.null(results)) NULL else results[results$replicate_id == replicateId, , drop = FALSE]
@@ -714,6 +1110,14 @@ runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = NULL,
 				match(results$learner, learners)), , drop = FALSE]
 			rownames(results) <- NULL
 			writeRmseCheckpoint(results = results, path = checkpointPath)
+			summary <- summarize_rmse_results(
+				results = results,
+				replicate_ids = replicateIds
+			)
+			write_rmse_summary(
+				summary = summary,
+				path = file.path(outputDirectory, "summary.csv")
+			)
 		}
 	}
 	if (nrow(results) != length(replicateIds) * length(learners)) {
@@ -734,8 +1138,31 @@ runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = NULL,
 #' @param sourceDirectory Optional absolute simulation source directory.
 #' @return Zero for success and one if any learner failed.
 runRmseStudyCli <- function(arguments, sourceDirectory = NULL) {
-	if (length(arguments) < 2L) {
-		stop("Usage: Rscript run_rmse_study.R <cdm.duckdb> <output> [--workers N] [--threads-per-worker N] [--resume] [--retry-failed]", call. = FALSE)
+	usage <- paste(
+		"Usage:",
+		"Rscript run_rmse_study.R <cdm.duckdb> <output> [--workers N]",
+		"[--threads-per-worker N] [--resume] [--retry-failed]\n",
+		"   or:",
+		"Rscript run_rmse_study.R --summarize-existing <output-directory>"
+	)
+	if (length(x = arguments) > 0L &&
+		identical(x = arguments[[1]], y = "--summarize-existing")) {
+		if (length(x = arguments) != 2L ||
+			grepl(pattern = "^--", x = arguments[[2]])) {
+			stop(usage, call. = FALSE)
+		}
+		summarize_existing_rmse_study(
+			output_directory = arguments[[2]]
+		)
+		summary_path <- file.path(
+			normalizePath(path = arguments[[2]], mustWork = TRUE),
+			"summary.csv"
+		)
+		writeLines(text = summary_path, con = stdout())
+		return(0L)
+	}
+	if (length(x = arguments) < 2L) {
+		stop(usage, call. = FALSE)
 	}
 	options <- list()
 	index <- 3L

@@ -5,8 +5,8 @@ active_profile: rmse_study
 
 profiles:
   rmse_study:
-    pilot_n: 100000
-    train_n: 5000
+    pilot_n: 10000
+    train_n: 500
     test_n: 100000
     replicates: 50
 
