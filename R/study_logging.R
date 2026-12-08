@@ -51,7 +51,13 @@ format_study_log_value <- function(value) {
 	encodeString(x = as.character(value), quote = "\"")
 }
 
-format_study_log_line <- function(logger, level, event, fields) {
+format_study_log_line <- function(
+	logger,
+	level,
+	event,
+	fields,
+	timestamp = Sys.time()
+) {
 	combined <- logger$context
 	if (length(fields) > 0L) {
 		combined[names(fields)] <- fields
@@ -72,7 +78,7 @@ format_study_log_line <- function(logger, level, event, fields) {
 	}
 	paste(
 		c(
-			format(Sys.time(), format = "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+			format(x = timestamp, format = "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
 			as.character(level),
 			paste0("event=", event),
 			paste0("stage=", logger$stage),
@@ -81,6 +87,324 @@ format_study_log_line <- function(logger, level, event, fields) {
 		),
 		collapse = " "
 	)
+}
+
+display_width <- function(text) {
+	nchar(x = text, type = "width")
+}
+
+study_console_event_fields <- function(event) {
+	switch(
+		EXPR = event,
+		study_plan = c("pilot_n", "train_n", "test_n", "replicates"),
+		database_opened = c("database_path"),
+		metadata_written = character(),
+		population_started = c("split", "replicate_id", "n_requested"),
+		population_completed = c(
+			"split",
+			"replicate_id",
+			"n_generated",
+			"elapsed_seconds"
+		),
+		calibration_completed = c("passing_targets", "failing_targets"),
+		calibration_target_failed = c("metric_name"),
+		report_started = c("report_path"),
+		report_completed = c("report_path"),
+		report_skipped = c("reason"),
+		analysis_views_completed = character(),
+		database_closed = character(),
+		run_completed = c("elapsed_seconds"),
+		run_failed = c(
+			"stage",
+			"split",
+			"replicate_id",
+			"population_id",
+			"error_class",
+			"error_message",
+			"elapsed_seconds"
+		),
+		run_aborted = c(
+			"stage",
+			"split",
+			"replicate_id",
+			"population_id",
+			"reason",
+			"elapsed_seconds"
+		),
+		condition = c("stage", "condition_class", "condition_message")
+	)
+}
+
+select_study_console_fields <- function(event, stage, context, fields) {
+	selected <- study_console_event_fields(event = event)
+	if (is.null(selected)) {
+		values <- fields
+		if (!("stage" %in% names(values))) {
+			values <- c(list(stage = stage), values)
+		}
+		return(values)
+	}
+	merged <- context
+	if (is.null(merged)) {
+		merged <- list()
+	}
+	if (length(fields) > 0L) {
+		merged[names(fields)] <- fields
+	}
+	result <- list()
+	for (name in selected) {
+		if (identical(name, "stage")) {
+			result[["stage"]] <- stage
+		} else if (name %in% names(merged)) {
+			result[[name]] <- merged[[name]]
+		}
+	}
+	result
+}
+
+format_study_console_value <- function(value) {
+	if (length(value) == 0L) {
+		return("NA")
+	}
+	if (length(value) > 1L) {
+		return(paste(
+			vapply(
+				X = value,
+				FUN = format_study_console_value,
+				FUN.VALUE = character(1),
+				USE.NAMES = FALSE
+			),
+			collapse = ","
+		))
+	}
+	if (is.character(value)) {
+		if (is.na(value)) {
+			return("NA")
+		}
+		if (stringr::str_detect(
+			string = value,
+			pattern = "^[A-Za-z0-9_.:/-]+$"
+		)) {
+			return(value)
+		}
+		return(encodeString(x = value, quote = "\""))
+	}
+	if (is.logical(value)) {
+		if (is.na(value)) {
+			return("NA")
+		}
+		if (value) {
+			return("TRUE")
+		}
+		return("FALSE")
+	}
+	if (is.numeric(value)) {
+		if (is.na(value)) {
+			return("NA")
+		}
+		return(format(
+			x = value,
+			digits = 7,
+			scientific = FALSE,
+			trim = TRUE,
+			decimal.mark = "."
+		))
+	}
+	format_study_log_value(value = value)
+}
+
+is_finite_study_number <- function(value) {
+	is.numeric(value) && length(value) == 1L && is.finite(value)
+}
+
+wrap_study_console_text <- function(text, width) {
+	words <- strsplit(x = text, split = "[[:space:]]+")[[1]]
+	if (length(words) == 0L) {
+		return(text)
+	}
+	lines <- character()
+	current <- words[1]
+	for (word in words[-1]) {
+		candidate <- paste(current, word)
+		if (display_width(text = candidate) <= width) {
+			current <- candidate
+		} else {
+			lines <- c(lines, current)
+			current <- word
+		}
+	}
+	c(lines, current)
+}
+
+wrap_study_console_tokens <- function(header, tokens, width = 100L) {
+	lines <- character()
+	current <- header
+	for (token in tokens) {
+		text <- token$text
+		if (length(text) == 0L || is.na(text)) {
+			text <- "NA"
+		}
+		text <- as.character(text)
+		if (!nzchar(current)) {
+			current <- "  "
+		}
+		separator <- if (identical(current, "  ")) "" else " "
+		candidate <- paste0(current, separator, text)
+		if (display_width(text = candidate) <= width) {
+			current <- candidate
+			next
+		}
+		if (!identical(current, "  ")) {
+			lines <- c(lines, current)
+		}
+		content_width <- max(width - 2L, 1L)
+		if (isTRUE(token$wrappable) &&
+			display_width(text = text) > content_width) {
+			chunks <- wrap_study_console_text(
+				text = text,
+				width = content_width
+			)
+			lines <- c(lines, paste0("  ", chunks))
+			current <- ""
+		} else {
+			current <- paste0("  ", text)
+		}
+	}
+	if (nzchar(current) && !identical(current, "  ")) {
+		lines <- c(lines, current)
+	}
+	lines
+}
+
+format_study_console_event <- function(
+	logger,
+	level,
+	event,
+	fields,
+	timestamp,
+	width = 100L
+) {
+	header <- paste0(
+		format(x = timestamp, format = "%H:%M:%SZ", tz = "UTC"),
+		" ",
+		as.character(level),
+		" ",
+		event
+	)
+	selected <- select_study_console_fields(
+		event = event,
+		stage = logger$stage,
+		context = logger$context,
+		fields = fields
+	)
+	tokens <- list()
+	for (name in names(selected)) {
+		value <- selected[[name]]
+		label <- name
+		suffix <- ""
+		if (identical(name, "elapsed_seconds")) {
+			label <- "elapsed"
+			if (is_finite_study_number(value = value)) {
+				suffix <- "s"
+			}
+		}
+		tokens <- c(
+			tokens,
+			list(list(
+				text = paste0(
+					label,
+					"=",
+					format_study_console_value(value = value),
+					suffix
+				),
+				wrappable = name %in% c(
+					"error_message",
+					"reason",
+					"condition_message"
+				)
+			))
+		)
+	}
+	wrap_study_console_tokens(
+		header = header,
+		tokens = tokens,
+		width = width
+	)
+}
+
+write_study_console_event <- function(
+	logger,
+	level,
+	event,
+	fields,
+	timestamp,
+	width = 100L
+) {
+	lines <- tryCatch(
+		expr = withCallingHandlers(
+			format_study_console_event(
+				logger = logger,
+				level = level,
+				event = event,
+				fields = fields,
+				timestamp = timestamp,
+				width = width
+			),
+			warning = function(warning) invokeRestart("muffleWarning"),
+			message = function(message) invokeRestart("muffleMessage")
+		),
+		error = function(error) error
+	)
+	if (inherits(lines, "error")) {
+		write_study_log_stderr(
+			paste0(
+				"Study log console formatting failed: ",
+				conditionMessage(lines),
+				"\n"
+			)
+		)
+		return(invisible(NULL))
+	}
+	write_study_log_stderr(paste0(paste(lines, collapse = "\n"), "\n"))
+	invisible(NULL)
+}
+
+write_study_console_announcement <- function(label, value, width = 100L) {
+	lines <- tryCatch(
+		expr = withCallingHandlers(
+			wrap_study_console_tokens(
+				header = paste0(label, ":"),
+				tokens = list(list(text = value, wrappable = FALSE)),
+				width = width
+			),
+			warning = function(warning) invokeRestart("muffleWarning"),
+			message = function(message) invokeRestart("muffleMessage")
+		),
+		error = function(error) error
+	)
+	if (inherits(lines, "error")) {
+		write_study_log_stderr(paste0(label, ": ", value, "\n"))
+		return(invisible(NULL))
+	}
+	write_study_log_stderr(paste0(paste(lines, collapse = "\n"), "\n"))
+	invisible(NULL)
+}
+
+write_study_console_diagnostic <- function(text, width = 100L) {
+	lines <- tryCatch(
+		expr = withCallingHandlers(
+			wrap_study_console_text(text = text, width = width),
+			warning = function(warning) invokeRestart("muffleWarning"),
+			message = function(message) invokeRestart("muffleMessage")
+		),
+		error = function(error) error
+	)
+	if (inherits(lines, "error")) {
+		write_study_log_stderr(paste0(text, "\n"))
+		return(invisible(NULL))
+	}
+	write_study_log_stderr(paste0(paste(lines, collapse = "\n"), "\n"))
+	invisible(NULL)
 }
 
 handle_study_log_failure <- function(logger, event, message, required) {
@@ -93,11 +417,10 @@ handle_study_log_failure <- function(logger, event, message, required) {
 	}
 	if (!isTRUE(logger$logging_failure_reported)) {
 		logger$logging_failure_reported <- TRUE
-		write_study_log_stderr(
+		write_study_console_diagnostic(
 			paste0(
 				"Study log write failed; continuing without file logging: ",
-				message,
-				"\n"
+				message
 			)
 		)
 	}
@@ -207,9 +530,8 @@ create_study_logger <- function(
 			)
 		}
 	)
-	write_study_log_stderr(
-		paste0("Study log: ", path, "\n")
-	)
+	write_study_console_announcement(label = "Study run", value = run_id)
+	write_study_console_announcement(label = "Study log", value = path)
 	logger
 }
 
@@ -233,13 +555,15 @@ log_study_event <- function(
 	if (is.null(logger)) {
 		return(invisible(NULL))
 	}
+	timestamp <- Sys.time()
 	formatted <- tryCatch(
 		expr = withCallingHandlers(
 			format_study_log_line(
 				logger = logger,
 				level = level,
 				event = event,
-				fields = fields
+				fields = fields,
+				timestamp = timestamp
 			),
 			warning = function(warning) invokeRestart("muffleWarning"),
 			message = function(message) invokeRestart("muffleMessage")
@@ -282,7 +606,13 @@ log_study_event <- function(
 		}
 	}
 	if (isTRUE(console)) {
-		write_study_log_stderr(paste0(formatted, "\n"))
+		write_study_console_event(
+			logger = logger,
+			level = level,
+			event = event,
+			fields = fields,
+			timestamp = timestamp
+		)
 	}
 	invisible(NULL)
 }
@@ -311,11 +641,10 @@ close_study_logger <- function(logger) {
 		error = function(error) error
 	)
 	if (inherits(failure, "error")) {
-		write_study_log_stderr(
+		write_study_console_diagnostic(
 			paste0(
 				"Failed to close the study log: ",
-				conditionMessage(failure),
-				"\n"
+				conditionMessage(failure)
 			)
 		)
 	}

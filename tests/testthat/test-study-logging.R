@@ -14,6 +14,22 @@ create_test_logger <- function(directory, run_id = "test_run") {
 	)
 }
 
+format_console_timestamp <- function() {
+	as.POSIXct("2026-12-08 10:12:36", tz = "UTC")
+}
+
+create_console_logger <- function() {
+	logger <- new.env(parent = emptyenv())
+	logger$run_id <- "test_run"
+	logger$stage <- "population_persistence"
+	logger$context <- list(
+		population_id = "population_1",
+		split = "train",
+		replicate_id = 43L
+	)
+	logger
+}
+
 testthat::test_that("each invocation reserves a separate log", {
 	directory <- create_logger_test_directory()
 	on.exit(unlink(x = directory, recursive = TRUE), add = TRUE)
@@ -172,10 +188,266 @@ testthat::test_that("logger operations preserve RNG state and global options", {
 		level = "INFO",
 		event = "reproducibility_event",
 		fields = list(number = 1.5),
-		console = FALSE
+		console = TRUE
 	)
 	close_study_logger(logger = logger)
 	testthat::expect_identical(.Random.seed, seed_before)
 	testthat::expect_identical(RNGkind(), rng_before)
 	testthat::expect_identical(options(), options_before)
+})
+
+testthat::test_that(
+	"compact summaries keep key population fields within width",
+	{
+	logger <- create_console_logger()
+	lines <- format_study_console_event(
+		logger = logger,
+		level = "INFO",
+		event = "population_completed",
+		fields = list(
+			population_id = "primary_dgp_rmse_study_shared_test_train_43",
+			n_generated = 500L,
+			elapsed_seconds = 0.79
+		),
+		timestamp = format_console_timestamp()
+	)
+	testthat::expect_length(lines, 1L)
+	testthat::expect_identical(
+		lines,
+		paste0(
+			"10:12:36Z INFO population_completed split=train",
+			" replicate_id=43 n_generated=500 elapsed=0.79s"
+		)
+	)
+	testthat::expect_lte(nchar(lines, type = "width"), 100L)
+	testthat::expect_false(grepl("population_id", lines, fixed = TRUE))
+})
+
+testthat::test_that(
+	"console fields prefer event values and handle unknown events",
+	{
+	logger <- create_console_logger()
+	lines <- format_study_console_event(
+		logger = logger,
+		level = "INFO",
+		event = "population_started",
+		fields = list(split = "test", replicate_id = 2L, n_requested = 80L),
+		timestamp = format_console_timestamp()
+	)
+	summary <- paste(lines, collapse = " ")
+	testthat::expect_match(summary, "split=test", fixed = TRUE)
+	testthat::expect_match(summary, "replicate_id=2", fixed = TRUE)
+	testthat::expect_match(summary, "n_requested=80", fixed = TRUE)
+	testthat::expect_false(grepl("population_1", summary, fixed = TRUE))
+
+	unknown <- format_study_console_event(
+		logger = logger,
+		level = "WARN",
+		event = "custom_event",
+		fields = list(detail = "value"),
+		timestamp = format_console_timestamp()
+	)
+	testthat::expect_identical(
+		unknown,
+		paste0(
+			"10:12:36Z WARN custom_event",
+			" stage=population_persistence detail=value"
+		)
+	)
+})
+
+testthat::test_that(
+	"console summaries wrap long text and escape control characters",
+	{
+	logger <- create_console_logger()
+	lines <- format_study_console_event(
+		logger = logger,
+		level = "ERROR",
+		event = "run_failed",
+		fields = list(
+			error_class = "simpleError",
+			error_message = paste(
+				"Database already exists at",
+				"output/a_very_long_database_file_name.duckdb and",
+				"cannot be overwritten safely"
+			),
+			elapsed_seconds = 12.3
+		),
+		timestamp = format_console_timestamp()
+	)
+	testthat::expect_gt(length(lines), 1L)
+	testthat::expect_true(any(grepl(
+		"overwritten safely",
+		lines,
+		fixed = TRUE
+	)))
+	testthat::expect_lte(max(nchar(lines, type = "width")), 100L)
+
+	long_id <- paste(rep("x", 120L), collapse = "")
+	token_lines <- format_study_console_event(
+		logger = logger,
+		level = "ERROR",
+		event = "run_failed",
+		fields = list(
+			error_class = "simpleError",
+			error_message = long_id,
+			elapsed_seconds = 1
+		),
+		timestamp = format_console_timestamp()
+	)
+	testthat::expect_true(any(grepl(long_id, token_lines, fixed = TRUE)))
+	testthat::expect_true(any(nchar(token_lines, type = "width") > 100L))
+
+	testthat::expect_identical(
+		format_study_console_value("line1\nline2"),
+		"\"line1\\nline2\""
+	)
+	testthat::expect_identical(
+		nchar(format_study_console_value("漢字"), type = "width"),
+		6L
+	)
+})
+
+testthat::test_that("console summaries do not change complete file records", {
+	directory <- create_logger_test_directory()
+	on.exit(unlink(x = directory, recursive = TRUE), add = TRUE)
+	logger <- create_test_logger(directory)
+	set_study_log_context(
+		logger = logger,
+		stage = "population_persistence",
+		fields = list(
+			population_id = "population_1",
+			split = "train",
+			replicate_id = 2L
+		)
+	)
+	console <- capture.output(
+		{
+			log_study_event(
+				logger = logger,
+				level = "INFO",
+				event = "population_completed",
+				fields = list(
+					n_generated = 60L,
+					elapsed_seconds = 2.1
+				)
+			)
+			log_study_event(
+				logger = logger,
+				level = "INFO",
+				event = "hidden_event",
+				console = FALSE
+			)
+		},
+		type = "message"
+	)
+	close_study_logger(logger = logger)
+	testthat::expect_true(any(grepl(
+		paste0(
+			"population_completed split=train replicate_id=2",
+			" n_generated=60 elapsed=2.1s"
+		),
+		console,
+		fixed = TRUE
+	)))
+	testthat::expect_false(any(grepl("hidden_event", console, fixed = TRUE)))
+	testthat::expect_false(any(grepl("population_id", console, fixed = TRUE)))
+	lines <- readLines(con = logger$path, warn = FALSE)
+	record <- lines[grepl("event=population_completed", lines, fixed = TRUE)]
+	testthat::expect_length(record, 1L)
+	testthat::expect_match(record, "population_id=\"population_1\"")
+	testthat::expect_match(record, "n_generated=60")
+	testthat::expect_match(record, "elapsed_seconds=2.1")
+	testthat::expect_true(any(grepl("event=hidden_event", lines, fixed = TRUE)))
+})
+
+testthat::test_that(
+	"console progress continues after file logging fails once",
+	{
+	directory <- create_logger_test_directory()
+	on.exit(unlink(x = directory, recursive = TRUE), add = TRUE)
+	logger <- create_test_logger(directory)
+	original_connection <- logger$connection
+	logger$connection <- file(description = logger$path, open = "r")
+	close(con = original_connection)
+	set_study_log_context(
+		logger = logger,
+		stage = "population_persistence",
+		fields = list(split = "train", replicate_id = 1L)
+	)
+	messages <- capture.output(
+		{
+			log_study_event(
+				logger = logger,
+				level = "INFO",
+				event = "population_completed",
+				fields = list(
+					n_generated = 10L,
+					elapsed_seconds = 0.5
+				)
+			)
+			log_study_event(
+				logger = logger,
+				level = "INFO",
+				event = "run_completed",
+				fields = list(elapsed_seconds = 1.5)
+			)
+		},
+		type = "message"
+	)
+	testthat::expect_length(
+		grep("Study log write failed", messages, fixed = TRUE),
+		1L
+	)
+	testthat::expect_true(any(grepl(
+		"population_completed",
+		messages,
+		fixed = TRUE
+	)))
+	testthat::expect_true(any(grepl("elapsed=0.5s", messages, fixed = TRUE)))
+	testthat::expect_true(any(grepl("run_completed", messages, fixed = TRUE)))
+	testthat::expect_true(any(grepl("elapsed=1.5s", messages, fixed = TRUE)))
+	close_study_logger(logger = logger)
+})
+
+testthat::test_that("console formatter failures leave file logging active", {
+	directory <- create_logger_test_directory()
+	on.exit(unlink(x = directory, recursive = TRUE), add = TRUE)
+	logger <- create_test_logger(directory)
+	target <- environment(log_study_event)
+	original_format <- get(x = "format_study_console_event", envir = target)
+	assign(
+		x = "format_study_console_event",
+		value = function(...) stop("injected console failure"),
+		envir = target
+	)
+	on.exit(
+		assign(
+			x = "format_study_console_event",
+			value = original_format,
+			envir = target
+		),
+		add = TRUE
+	)
+	messages <- capture.output(
+		log_study_event(
+			logger = logger,
+			level = "INFO",
+			event = "console_failure_event"
+		),
+		type = "message"
+	)
+	testthat::expect_true(any(grepl(
+		"console formatting failed",
+		messages,
+		fixed = TRUE
+	)))
+	testthat::expect_true(isTRUE(logger$active))
+	close_study_logger(logger = logger)
+	lines <- readLines(con = logger$path, warn = FALSE)
+	testthat::expect_true(any(grepl(
+		"event=console_failure_event",
+		lines,
+		fixed = TRUE
+	)))
 })

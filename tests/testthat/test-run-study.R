@@ -496,12 +496,32 @@ testthat::test_that("command-line runner logs success and failure separately", {
 	runner <- file.path(simulationRoot, "R", "run_study.R")
 	success <- run_command_line(c(runner, configuration$path))
 	testthat::expect_identical(success$status, 0L)
+	testthat::expect_true(any(grepl(
+		"Study run: cli",
+		success$output,
+		fixed = TRUE
+	)))
+	testthat::expect_true(any(grepl(
+		"INFO population_completed",
+		success$output,
+		fixed = TRUE
+	)))
 	testthat::expect_true(file.exists(file.path(directory, "cli.duckdb")))
 	log_paths <- study_log_paths(directory)
 	testthat::expect_length(log_paths, 1L)
 	testthat::expect_true("run_completed" %in% read_study_log(log_paths[1])$events)
 	failure <- run_command_line(c(runner, configuration$path))
 	testthat::expect_gt(failure$status, 0L)
+	testthat::expect_true(any(grepl(
+		"ERROR run_failed",
+		failure$output,
+		fixed = TRUE
+	)))
+	testthat::expect_true(any(grepl(
+		"stage=database",
+		failure$output,
+		fixed = TRUE
+	)))
 	log_paths <- study_log_paths(directory)
 	testthat::expect_length(log_paths, 2L)
 	completed <- vapply(
