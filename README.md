@@ -125,15 +125,24 @@ Rscript R/run_omop_materialization.R \
   output/primary_dgp_rmse_study_shared_test_omop.duckdb
 ```
 
-This configuration retains the prototype DGP and 100,000-person pilot, but
-generates 50 training replicates of 5,000 people and one shared test population
-of 100,000. It uses a separate run name and database filename, disables the
-HTML report, and refuses to overwrite an existing raw database. Materialization
-also refuses to overwrite the destination. The pilot calibration metrics are
-still stored, but failed calibration does not stop generation; inspect them
-before interpreting results. Generation or materialization errors can leave
-partial files: inspect them and choose fresh paths rather than assuming a file
-represents a completed run.
+Generation reads the YAML and embeds a snapshot of the parsed configuration and
+its hash in the raw database; materialization copies that snapshot into
+`metadata.run` in the CDM. The current `rmse_study` profile retains the
+prototype DGP and uses a 10,000-person pilot, 50 training replicates of 500
+people, and one shared test population of 100,000. It uses a separate run name
+and database filename, disables the HTML report, and refuses to overwrite an
+existing raw database. Materialization also refuses to overwrite the
+destination. The pilot calibration metrics are still stored, but failed
+calibration does not stop generation; inspect them before interpreting results.
+Generation or materialization errors can leave partial files: inspect them and
+choose fresh paths rather than assuming a file represents a completed run.
+
+Analysis derives the training and test population sizes, replicate count, active
+profile, and configuration hash from the CDM snapshot, not from the YAML file on
+disk. To change any of those values, edit the YAML, generate a new raw database,
+and materialize a new CDM under fresh paths that respect the existing overwrite
+rules. A CDM materialized from an earlier configuration continues to use that
+saved configuration even if the YAML file has since changed.
 
 Run the analysis from `simulation/` with the required package dependencies
 installed, including PatientLevelCausalEffect, PatientLevelPrediction,
@@ -144,6 +153,26 @@ Rscript R/run_rmse_study.R \
   output/primary_dgp_rmse_study_shared_test_omop.duckdb \
   output/rmse_study_results --workers 2
 ```
+
+No population-size or replicate-count flags are required because the runner
+resolves them from the CDM snapshot and prints them at startup, for example:
+
+```text
+RMSE study: profile=rmse_study; training replicates=50/50; train_n=500;
+test_n=100000; configuration_sha256=<hash>
+```
+
+The CDM must contain a valid schema-v2 saved configuration and population plan
+(layout `shared_test_v1`, simulator version `0.2.0`) in `metadata.run` and
+`metadata.population`. A database with missing, malformed, or unsupported
+metadata is rejected before any learner starts.
+
+From R, `runRmseStudy()` accepts an optional `replicateIds` subset and optional
+`expectedTrainN` and `expectedTestN` assertions. Leaving `replicateIds = NULL`
+selects every training replicate in the saved plan; an explicit subset runs only
+those replicates in the caller's order. Explicit sizes must match the saved
+profile. `preflightRmseStudy()` performs the same resolution and cohort checks
+without fitting learners.
 
 `--workers N` sets the maximum number of persistent worker processes (default
 2). `--threads-per-worker N` sets the DuckDB thread limit and common OpenMP,
@@ -160,21 +189,26 @@ extraction. The runner does not automatically execute that test; a skipped test
 is not proof that the extraction stack supports concurrent read-only access.
 
 The runner uses an existing CDM file and, for a new run, an output directory
-whose parent exists. It runs S, T, and X learners for replicates 1 through 50,
-with artifacts isolated under `replicate_<id>/<learner>/attempt_<n>/`. The
-coordinator checkpoints `results.csv` after each wave of completed worker jobs;
-it contains the latest success or failure row per replicate and learner,
-including attempt, worker, seeds, metrics, failure stage, and error message.
-`manifest.rds` records the inputs and integrity information used to validate
-resume. `reproducibility.rds` records run metadata and status. Setup and
-shared-test extraction failures stop the run. Training extraction, fit,
-prediction, and evaluation failures are reported per learner; the command exits
-unsuccessfully when failures remain.
+whose parent exists. It runs S, T, and X learners for every selected training
+replicate from the saved plan, with artifacts isolated under
+`replicate_<id>/<learner>/attempt_<n>/`. The coordinator checkpoints `results.csv`
+after each wave of completed worker jobs; it contains the latest success or
+failure row per replicate and learner, including attempt, worker, seeds, metrics,
+failure stage, and error message. `manifest.rds` records the inputs and
+integrity information used to validate resume, including the resolved
+replicate IDs, population sizes, active profile, configured replicate count,
+configuration hash, and helper-source hashes. `reproducibility.rds` records run
+metadata and status. Setup and shared-test extraction failures stop the run.
+Training extraction, fit, prediction, and evaluation failures are reported per
+learner; the command exits unsuccessfully when failures remain.
 
 Pass `--resume` with the same CDM and output directory to continue missing work.
 Existing failed rows are retained unless `--retry-failed` is also supplied;
 successful rows are not retried. Resume requires `manifest.rds` to match the
 current database, study inputs, source files, R version, and library paths.
+Manifests written by this runner use version 3. A study created by the previous
+version-2 runner cannot be resumed with the changed source and manifest format;
+continue it with its original code or rerun it into a new output directory.
 Preserve the output and metadata: interrupted work can leave partial attempt
 directories, and subsequent attempts use new directories rather than replacing
 them. If a worker process dies, the coordinator stops without committing its

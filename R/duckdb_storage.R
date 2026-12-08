@@ -173,7 +173,12 @@ validateStudyPopulationMetadata <- function(connection) {
 				conn = connection,
 				name = DBI::Id(schema = "metadata", table = table)
 			),
-			error = function(error) invalid("missing or unreadable metadata tables")
+			error = function(error) {
+				invalid(paste0(
+					"missing or unreadable metadata.", table, " table: ",
+					conditionMessage(error)
+				))
+			}
 		)
 	}
 	run <- read_metadata(table = "run")
@@ -186,9 +191,19 @@ validateStudyPopulationMetadata <- function(connection) {
 		"population_id", "run_id", "split", "replicate_id", "seed",
 		"n_requested", "n_generated"
 	)
-	if (nrow(run) != 1L || !all(run_fields %in% names(run)) ||
+	missing_run_fields <- setdiff(run_fields, names(run))
+	if ("configuration_yaml" %in% missing_run_fields) {
+		invalid("metadata.run is missing configuration_yaml")
+	}
+	if ("configuration_sha256" %in% missing_run_fields) {
+		invalid("metadata.run is missing configuration_sha256")
+	}
+	if (nrow(run) != 1L || length(missing_run_fields) > 0L ||
 		!all(population_fields %in% names(populations))) {
 		invalid("missing fields or incorrect run count")
+	}
+	if (is.na(run$configuration_yaml) || is.na(run$configuration_sha256)) {
+		invalid("metadata.run is missing the saved configuration or its hash")
 	}
 	if (anyNA(run[run_fields]) ||
 		!identical(as.numeric(run$configuration_schema_version), 2) ||
@@ -232,15 +247,31 @@ validateStudyPopulationMetadata <- function(connection) {
 	if (anyNA(populations$population_id)) {
 		invalid("population identifiers do not match the plan")
 	}
-	for (field in setdiff(names(plan), "event_seed")) {
+	for (field in setdiff(names(plan), c("event_seed", "n_requested", "n_generated"))) {
 		if (!all(populations[[field]] == plan[[field]])) {
 			invalid(paste("population", field, "does not match the plan"))
 		}
 	}
-	if (!all(populations$n_generated == plan$n_requested)) {
-		invalid("generated population sizes do not match the plan")
+	for (index in seq_len(nrow(plan))) {
+		for (field in c("n_requested", "n_generated")) {
+			actual <- populations[[field]][index]
+			expected <- plan$n_requested[index]
+			if (!isTRUE(actual == expected)) {
+				invalid(paste0(
+					plan$split[index], " replicate ", plan$replicate_id[index],
+					" has ", field, " ", format(actual, scientific = FALSE, trim = TRUE),
+					"; the saved study plan expects ",
+					format(expected, scientific = FALSE, trim = TRUE), "."
+				))
+			}
+		}
 	}
-	invisible(list(run = run, populations = populations))
+	invisible(list(
+		run = run,
+		populations = populations,
+		configuration = configuration,
+		plan = plan
+	))
 }
 
 createAnalysisViews <- function(connection) {

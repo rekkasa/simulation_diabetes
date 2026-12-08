@@ -75,42 +75,142 @@ evaluateRmsePredictions <- function(predictions, population, cdmDatabasePath) {
 	calculateCateMetrics(predictionTruth = matched)
 }
 
+#' Resolve the directory containing the simulation R scripts
+#'
+#' @param source_directory Explicit source directory, or NULL to search the
+#'   working directory.
+#' @return The normalized absolute source directory.
+resolve_rmse_source_directory <- function(source_directory = NULL) {
+	required <- c(
+		"run_rmse_study.R", "omop_evaluation.R", "rmse_parallel_worker.R",
+		"configuration.R", "duckdb_storage.R"
+	)
+	if (is.null(source_directory)) {
+		candidates <- c(file.path(getwd(), "simulation", "R"), file.path(getwd(), "R"))
+		matches <- candidates[file.exists(file.path(candidates, "run_rmse_study.R"))]
+		if (!length(matches)) {
+			stop("Specify sourceDirectory containing the simulation R scripts.", call. = FALSE)
+		}
+		source_directory <- matches[1]
+	}
+	if (!is.character(source_directory) || length(source_directory) != 1L ||
+		is.na(source_directory) || !nzchar(source_directory) ||
+		!dir.exists(source_directory)) {
+		stop("sourceDirectory must name an existing directory.", call. = FALSE)
+	}
+	source_directory <- normalizePath(path = source_directory, mustWork = TRUE)
+	missing <- required[!file.exists(file.path(source_directory, required))]
+	if (length(missing)) {
+		stop("sourceDirectory is missing required source files: ",
+			paste(missing, collapse = ", "), ".", call. = FALSE)
+	}
+	source_directory
+}
+
+#' Load configuration and metadata helpers in a private environment
+#'
+#' @param source_directory Validated source directory.
+#' @return An environment containing the metadata-validation helpers.
+load_rmse_metadata_helpers <- function(source_directory) {
+	helpers <- new.env(parent = baseenv())
+	sys.source(file = file.path(source_directory, "configuration.R"), envir = helpers)
+	sys.source(file = file.path(source_directory, "duckdb_storage.R"), envir = helpers)
+	helpers
+}
+
 #' Validate materialized population metadata and treatment cohort counts
 #'
 #' @param cdmDatabasePath Materialized CDM database path.
-#' @param replicateIds Training replicate identifiers.
-#' @param expectedTrainN,expectedTestN Expected generated population sizes.
-#' @return Selected population metadata and the configuration hash, if available.
-preflightRmseStudy <- function(cdmDatabasePath, replicateIds, expectedTrainN, expectedTestN) {
+#' @param replicateIds Training replicate identifiers, or NULL for all.
+#' @param expectedTrainN,expectedTestN Optional expected generated sizes.
+#' @param sourceDirectory Directory containing the metadata helper scripts.
+#' @return Selected population metadata, resolved sizes, and study plan details.
+preflightRmseStudy <- function(
+	cdmDatabasePath,
+	replicateIds = NULL,
+	expectedTrainN = NULL,
+	expectedTestN = NULL,
+	sourceDirectory = NULL
+) {
+	sourceDirectory <- resolve_rmse_source_directory(source_directory = sourceDirectory)
+	helpers <- load_rmse_metadata_helpers(source_directory = sourceDirectory)
 	connection <- DBI::dbConnect(drv = duckdb::duckdb(), dbdir = cdmDatabasePath, read_only = TRUE)
 	on.exit(DBI::dbDisconnect(conn = connection, shutdown = TRUE), add = TRUE)
-	populations <- DBI::dbReadTable(
-		conn = connection, name = DBI::Id(schema = "metadata", table = "population")
-	)
-	fields <- c("population_id", "run_id", "split", "replicate_id", "n_requested", "n_generated")
-	if (!all(fields %in% names(populations)) || anyNA(populations[fields]) ||
-		anyDuplicated(populations$population_id)) {
-		stop("Invalid population metadata fields or keys.", call. = FALSE)
+	metadata <- helpers$validateStudyPopulationMetadata(connection = connection)
+	configuration <- metadata$configuration
+	plan <- metadata$plan
+	profile <- helpers$getActiveProfile(configuration = configuration)
+	configuredTrainN <- as.integer(profile$train_n)
+	configuredTestN <- as.integer(profile$test_n)
+	plannedIds <- as.integer(plan$replicate_id[plan$split == "train"])
+	configuredReplicates <- length(plannedIds)
+	if (is.null(replicateIds)) {
+		selectedIds <- plannedIds
+	} else {
+		if (!is.numeric(replicateIds) || length(replicateIds) == 0L ||
+			anyNA(replicateIds) || any(!is.finite(replicateIds)) ||
+			any(replicateIds < 1) || any(replicateIds != floor(replicateIds))) {
+			stop("replicateIds must be a nonempty numeric vector of positive whole numbers.",
+				call. = FALSE)
+		}
+		selectedIds <- as.integer(replicateIds)
+		if (anyDuplicated(selectedIds)) {
+			stop("replicateIds must not contain duplicates.", call. = FALSE)
+		}
+		outside <- setdiff(selectedIds, plannedIds)
+		if (length(outside)) {
+			stop("replicateIds must be within the saved study plan training replicates: ",
+				paste(plannedIds, collapse = ", "), ".", call. = FALSE)
+		}
 	}
-	selected <- list()
-	for (index in seq_len(length(replicateIds) + 1L)) {
-		isTest <- index == 1L
-		replicateId <- if (isTest) 0 else replicateIds[index - 1L]
-		split <- if (isTest) "test" else "train"
-		expectedN <- if (isTest) expectedTestN else expectedTrainN
-		matches <- which(populations$split == split & populations$replicate_id == replicateId)
-		if (length(matches) != 1L || (isTest && sum(populations$split == "test") != 1L)) {
-			stop("Expected exactly one metadata population for ", split, " replicate ",
-				replicateId, ".", call. = FALSE)
+	resolve_size <- function(value, configured, name) {
+		if (is.null(value)) {
+			return(configured)
 		}
-		population <- populations[matches, , drop = FALSE]
-		if (!is.numeric(population$n_requested) || !is.numeric(population$n_generated) ||
-			population$n_requested != expectedN || population$n_generated != expectedN) {
-			stop("Population size does not match expected size for ", split, " replicate ",
-				replicateId, ".", call. = FALSE)
+		if (!is.numeric(value) || length(value) != 1L || is.na(value) ||
+			!is.finite(value) || value < 1 || value != floor(value)) {
+			stop(name, " must be one positive whole number.", call. = FALSE)
 		}
+		if (as.numeric(value) != configured) {
+			stop(name, " does not match the saved study profile: expected ",
+				configured, ".", call. = FALSE)
+		}
+		as.integer(value)
+	}
+	expectedTrainN <- resolve_size(expectedTrainN, configuredTrainN, "expectedTrainN")
+	expectedTestN <- resolve_size(expectedTestN, configuredTestN, "expectedTestN")
+	testRow <- which(plan$split == "test")
+	if (length(testRow) != 1L) {
+		stop("The saved study plan must contain exactly one shared test population.",
+			call. = FALSE)
+	}
+	trainRows <- which(plan$split == "train")
+	selectedPlanRows <- c(testRow, trainRows[match(selectedIds, plan$replicate_id[trainRows])])
+	populations <- metadata$populations[selectedPlanRows, , drop = FALSE]
+	table_exists <- function(table) {
+		count <- DBI::dbGetQuery(
+			conn = connection,
+			statement = paste(
+				"SELECT COUNT(*) AS table_count FROM information_schema.tables",
+				"WHERE table_schema = 'results' AND table_name = ?"
+			),
+			params = list(table)
+		)$table_count[1]
+		as.numeric(count) > 0
+	}
+	for (index in seq_len(nrow(populations))) {
+		population <- populations[index, , drop = FALSE]
+		isTest <- population$split == "test"
+		replicateId <- population$replicate_id
+		expectedN <- as.numeric(population$n_requested)
 		table <- if (isTest) "cohort_test_shared" else paste0("cohort_train_", replicateId)
-		identifier <- DBI::dbQuoteIdentifier(conn = connection, x = DBI::Id(schema = "results", table = table))
+		if (!table_exists(table = table)) {
+			stop("Required results cohort table is missing: results.", table, ".",
+				call. = FALSE)
+		}
+		identifier <- DBI::dbQuoteIdentifier(
+			conn = connection, x = DBI::Id(schema = "results", table = table)
+		)
 		counts <- DBI::dbGetQuery(
 			conn = connection,
 			statement = paste(
@@ -119,10 +219,13 @@ preflightRmseStudy <- function(cdmDatabasePath, replicateIds, expectedTrainN, ex
 				"FROM", identifier, "WHERE cohort_definition_id IN (1001, 1002)"
 			)
 		)
-		if (counts$row_count != expectedN || counts$nonnull_count != expectedN ||
-			counts$person_count != expectedN) {
-			stop("Treatment cohort size or subject keys do not match metadata: ", table, ".",
-				call. = FALSE)
+		if (as.numeric(counts$row_count[1]) != expectedN ||
+			as.numeric(counts$nonnull_count[1]) != expectedN ||
+			as.numeric(counts$person_count[1]) != expectedN) {
+			stop("Treatment cohort counts for results.", table, " do not match metadata: ",
+				"expected ", expectedN, " rows, found ", counts$row_count[1],
+				" rows, ", counts$nonnull_count[1], " non-null subjects, and ",
+				counts$person_count[1], " distinct subjects.", call. = FALSE)
 		}
 		if (!isTest) {
 			overlap <- DBI::dbGetQuery(
@@ -134,35 +237,21 @@ preflightRmseStudy <- function(cdmDatabasePath, replicateIds, expectedTrainN, ex
 					"AND test.cohort_definition_id IN (1001, 1002)"
 				)
 			)$person_count[1]
-			if (overlap != 0) {
-				stop("Training and shared-test treatment cohorts overlap: ", table, ".", call. = FALSE)
+			if (as.numeric(overlap) != 0) {
+				stop("Training and shared-test treatment cohorts overlap: results.",
+					table, " shares ", overlap, " subjects with the shared test.", call. = FALSE)
 			}
 		}
-		selected[[index]] <- population
 	}
-	selected <- do.call(what = rbind, args = selected)
-	if (length(unique(selected$run_id)) != 1L) {
-		stop("Selected populations must belong to one simulator run.", call. = FALSE)
-	}
-	configurationHash <- NA_character_
-	if (DBI::dbExistsTable(conn = connection, name = DBI::Id(schema = "metadata", table = "run"))) {
-		run <- DBI::dbReadTable(conn = connection, name = DBI::Id(schema = "metadata", table = "run"))
-		if (!"run_id" %in% names(run) || nrow(run) != 1L || is.na(run$run_id) ||
-			run$run_id != selected$run_id[1]) {
-			stop("Run metadata does not match selected populations.", call. = FALSE)
-		}
-		if ("population_layout" %in% names(run) &&
-			(is.na(run$population_layout) || run$population_layout != "shared_test_v1")) {
-			stop("Unsupported population layout.", call. = FALSE)
-		}
-		if ("configuration_sha256" %in% names(run)) {
-			configurationHash <- as.character(run$configuration_sha256[1])
-		}
-	}
-	if (!"seed" %in% names(selected)) {
-		selected$seed <- NA_real_
-	}
-	list(populations = selected, configurationHash = configurationHash)
+	list(
+		populations = populations,
+		configurationHash = as.character(metadata$run$configuration_sha256[1]),
+		active_profile = configuration$active_profile,
+		configured_replicate_count = as.integer(configuredReplicates),
+		replicate_ids = as.integer(selectedIds),
+		expected_train_n = as.integer(configuredTrainN),
+		expected_test_n = as.integer(configuredTestN)
+	)
 }
 
 #' Atomically replace a completed results checkpoint
@@ -326,17 +415,20 @@ validateRmseResults <- function(results, replicateIds, seed, expectedTrainN, exp
 #'
 #' @param cdmDatabasePath Existing materialized database.
 #' @param outputDirectory New output directory, or an existing study when resuming.
-#' @param replicateIds Training replicate identifiers.
+#' @param replicateIds Optional training replicate subset; NULL uses every
+#'   training replicate in the saved plan.
 #' @param seed Base learner seed.
-#' @param expectedTrainN,expectedTestN Expected population sizes.
+#' @param expectedTrainN,expectedTestN Optional expected-size assertions that
+#'   must match the saved study profile.
 #' @param workers Number of persistent PSOCK workers.
 #' @param threadsPerWorker Thread limit inherited by each worker.
 #' @param resume Resume an existing study.
 #' @param retryFailed Retry failed learner rows on resume.
-#' @param sourceDirectory Directory containing the coordinator, evaluator and worker scripts.
+#' @param sourceDirectory Directory containing the coordinator, evaluator,
+#'   worker, and helper scripts.
 #' @return One result row per completed learner.
-runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = seq_len(50L),
-	seed = 1L, expectedTrainN = 5000L, expectedTestN = 100000L, workers = 2L,
+runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = NULL,
+	seed = 1L, expectedTrainN = NULL, expectedTestN = NULL, workers = 2L,
 	threadsPerWorker = 1L,
 	resume = FALSE, retryFailed = FALSE, sourceDirectory = NULL) {
 	startedAt <- Sys.time()
@@ -344,17 +436,20 @@ runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = seq_le
 		is.na(cdmDatabasePath) || !file.exists(cdmDatabasePath) || dir.exists(cdmDatabasePath)) {
 		stop("cdmDatabasePath must name an existing database file.", call. = FALSE)
 	}
-	if (!is.numeric(replicateIds) || length(replicateIds) == 0L || anyNA(replicateIds) ||
-		any(!is.finite(replicateIds)) || any(replicateIds < 1) ||
-		any(replicateIds != floor(replicateIds)) || anyDuplicated(replicateIds) ||
-		!is.numeric(seed) || length(seed) != 1L || !is.finite(seed) || seed < 1 ||
-		seed != floor(seed) || seed + 3 * max(replicateIds) > .Machine$integer.max) {
-		stop("replicateIds and seed must be valid positive integers within the seed range.", call. = FALSE)
+	if (!is.numeric(seed) || length(seed) != 1L || !is.finite(seed) || seed < 1 ||
+		seed != floor(seed)) {
+		stop("seed must be a valid positive integer.", call. = FALSE)
 	}
-	for (value in list(expectedTrainN, expectedTestN, workers, threadsPerWorker)) {
+	for (value in Filter(Negate(is.null), list(expectedTrainN, expectedTestN))) {
 		if (!is.numeric(value) || length(value) != 1L || is.na(value) || !is.finite(value) ||
 			value < 1 || value != floor(value) || value > .Machine$integer.max) {
-			stop("Population sizes, workers and threadsPerWorker must be positive integers.", call. = FALSE)
+			stop("Population sizes must be positive integers.", call. = FALSE)
+		}
+	}
+	for (value in list(workers, threadsPerWorker)) {
+		if (!is.numeric(value) || length(value) != 1L || is.na(value) || !is.finite(value) ||
+			value < 1 || value != floor(value) || value > .Machine$integer.max) {
+			stop("workers and threadsPerWorker must be positive integers.", call. = FALSE)
 		}
 	}
 	if (!is.logical(resume) || length(resume) != 1L || is.na(resume) ||
@@ -370,23 +465,29 @@ runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = seq_le
 			call. = FALSE)
 	}
 	cdmDatabasePath <- normalizePath(path = cdmDatabasePath, mustWork = TRUE)
-	replicateIds <- as.integer(replicateIds)
+	sourceDirectory <- resolve_rmse_source_directory(source_directory = sourceDirectory)
 	metadata <- preflightRmseStudy(cdmDatabasePath = cdmDatabasePath, replicateIds = replicateIds,
-		expectedTrainN = expectedTrainN, expectedTestN = expectedTestN)
-	if (is.null(sourceDirectory)) {
-		candidates <- c(file.path(getwd(), "simulation", "R"), file.path(getwd(), "R"))
-		matches <- candidates[file.exists(file.path(candidates, "run_rmse_study.R"))]
-		if (!length(matches)) {
-			stop("Specify sourceDirectory containing the simulation R scripts.", call. = FALSE)
-		}
-		sourceDirectory <- matches[1]
+		expectedTrainN = expectedTrainN, expectedTestN = expectedTestN,
+		sourceDirectory = sourceDirectory)
+	replicateIds <- metadata$replicate_ids
+	expectedTrainN <- metadata$expected_train_n
+	expectedTestN <- metadata$expected_test_n
+	if (seed + 3 * max(replicateIds) > .Machine$integer.max) {
+		stop("replicateIds and seed must be valid positive integers within the seed range.", call. = FALSE)
 	}
-	sourceDirectory <- normalizePath(path = sourceDirectory, mustWork = TRUE)
-	sourcePaths <- file.path(sourceDirectory, c("run_rmse_study.R", "omop_evaluation.R",
-		"rmse_parallel_worker.R"))
-	if (!all(file.exists(sourcePaths))) {
-		stop("Coordinator, evaluator and worker source files must exist in sourceDirectory.", call. = FALSE)
-	}
+	message(
+		"RMSE study: profile=", metadata$active_profile,
+		"; training replicates=", length(replicateIds), "/", metadata$configured_replicate_count,
+		"; train_n=", expectedTrainN, "; test_n=", expectedTestN,
+		"; configuration_sha256=", metadata$configurationHash
+	)
+	workerSourceFiles <- c(
+		"run_rmse_study.R", "omop_evaluation.R", "rmse_parallel_worker.R"
+	)
+	sourcePaths <- file.path(sourceDirectory, workerSourceFiles)
+	manifestSourcePaths <- file.path(
+		sourceDirectory, c(workerSourceFiles, "configuration.R", "duckdb_storage.R")
+	)
 	if (!requireNamespace("digest", quietly = TRUE)) {
 		stop("The digest package is required for study integrity hashes.", call. = FALSE)
 	}
@@ -404,15 +505,18 @@ runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = seq_le
 	manifestPath <- file.path(outputDirectory, "manifest.rds")
 	checkpointPath <- file.path(outputDirectory, "results.csv")
 	packageNames <- c("PatientLevelCausalEffect", "PatientLevelPrediction", "FeatureExtraction",
-		"DatabaseConnector", "Andromeda", "DBI", "duckdb", "dplyr", "glmnet", "withr", "digest")
+		"DatabaseConnector", "Andromeda", "DBI", "duckdb", "dplyr", "glmnet", "withr", "digest",
+		"yaml", "tibble")
 	settings <- withr::with_seed(seed = as.integer(seed), code = createRmseSettings())
 	resolvedPackages <- getRmseResolvedPackages(packages = packageNames)
-	manifest <- list(version = 2L, cdmDatabasePath = cdmDatabasePath,
+	manifest <- list(version = 3L, cdmDatabasePath = cdmDatabasePath,
 		databaseSha256 = digest::digest(file = cdmDatabasePath, algo = "sha256"),
-		sourceSha256 = vapply(X = sourcePaths, FUN = function(path) {
+		sourceSha256 = vapply(X = manifestSourcePaths, FUN = function(path) {
 			digest::digest(file = path, algo = "sha256")
 		}, FUN.VALUE = character(1)), replicateIds = replicateIds, seed = as.integer(seed),
 		expectedTrainN = as.integer(expectedTrainN), expectedTestN = as.integer(expectedTestN),
+		activeProfile = metadata$active_profile,
+		configuredReplicateCount = as.integer(metadata$configured_replicate_count),
 		populationMetadata = metadata$populations, configurationHash = metadata$configurationHash,
 		rVersion = R.version.string, rngKind = RNGkind(), libraryPaths = .libPaths(), packages = resolvedPackages,
 		settings = settings, settingsHash = digest::digest(object = settings, algo = "sha256"))
@@ -446,6 +550,8 @@ runRmseStudy <- function(cdmDatabasePath, outputDirectory, replicateIds = seq_le
 		startedAt = startedAt, configurationHash = metadata$configurationHash,
 		cdmDatabasePath = cdmDatabasePath, replicateIds = replicateIds, seed = seed,
 		expectedTrainN = expectedTrainN, expectedTestN = expectedTestN,
+		activeProfile = metadata$active_profile,
+		configuredReplicateCount = metadata$configured_replicate_count,
 		populationMetadata = metadata$populations, settings = settings, rVersion = R.version.string,
 		platform = R.version$platform, rngKind = RNGkind(), libraryPaths = .libPaths(),
 		packagesAtStart = resolvedPackages, invocations = list())

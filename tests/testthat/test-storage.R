@@ -26,6 +26,9 @@ testthat::test_that("DuckDB storage separates analysis and truth", {
 	}
 	metadata <- validateStudyPopulationMetadata(connection = connection)
 	testthat::expect_equal(nrow(metadata$populations), nrow(plan))
+	testthat::expect_equal(nrow(metadata$run), 1L)
+	testthat::expect_identical(metadata$configuration$active_profile, configuration$active_profile)
+	testthat::expect_equal(metadata$plan, plan)
 	DBI::dbBegin(conn = connection)
 	configuration$report$template <- "missing/template.qmd"
 	stored_yaml <- yaml::as.yaml(x = configuration)
@@ -60,6 +63,61 @@ testthat::test_that("DuckDB storage separates analysis and truth", {
 	testthat::expect_error(
 		validateStudyPopulationMetadata(connection = connection),
 		"malformed configuration YAML"
+	)
+	DBI::dbRollback(conn = connection)
+	DBI::dbBegin(conn = connection)
+	DBI::dbExecute(
+		conn = connection,
+		statement = "ALTER TABLE metadata.run DROP COLUMN configuration_yaml"
+	)
+	testthat::expect_error(
+		validateStudyPopulationMetadata(connection = connection),
+		"metadata.run is missing configuration_yaml"
+	)
+	DBI::dbRollback(conn = connection)
+	DBI::dbBegin(conn = connection)
+	DBI::dbExecute(
+		conn = connection,
+		statement = "ALTER TABLE metadata.run DROP COLUMN configuration_sha256"
+	)
+	testthat::expect_error(
+		validateStudyPopulationMetadata(connection = connection),
+		"metadata.run is missing configuration_sha256"
+	)
+	DBI::dbRollback(conn = connection)
+	train_n <- plan$n_requested[plan$split == "train" & plan$replicate_id == 1L]
+	DBI::dbBegin(conn = connection)
+	DBI::dbExecute(
+		conn = connection,
+		statement = paste(
+			"UPDATE metadata.population SET n_generated = ?",
+			"WHERE split = 'train' AND replicate_id = 1"
+		),
+		params = list(train_n - 1)
+	)
+	testthat::expect_error(
+		validateStudyPopulationMetadata(connection = connection),
+		paste0(
+			"train replicate 1 has n_generated ", train_n - 1,
+			"; the saved study plan expects ", train_n
+		)
+	)
+	DBI::dbRollback(conn = connection)
+	DBI::dbBegin(conn = connection)
+	DBI::dbExecute(
+		conn = connection,
+		statement = paste(
+			"UPDATE metadata.population SET n_requested = ?",
+			"WHERE split = 'train' AND replicate_id = 1"
+		),
+		params = list(train_n + 1)
+	)
+	testthat::expect_error(
+		validateStudyPopulationMetadata(connection = connection),
+		paste0(
+			"train replicate 1 has n_requested ", train_n + 1,
+			"; the saved study plan expects ", train_n
+		)
 	)
 	DBI::dbRollback(conn = connection)
 	DBI::dbBegin(conn = connection)
