@@ -3,6 +3,22 @@
 This standalone R project generates synthetic populations from the primary
 empagliflozin versus sitagliptin DGP specified in `../simulation_setup.qmd`.
 
+## Latent-Variable Relationships
+
+The DGP draws correlated latent liabilities. The table lists each liability's
+direct links to observed baseline variables; other associations can arise
+through the observed variables' dependency structure.
+
+| Latent variable | Linked variables |
+| --- | --- |
+| `g` | `bmi`, `sbp`, `hba1c`, `uacr_category`, `prior_glucose_class_count`, `baseline_insulin_use` |
+| `r` | `egfr`, `uacr_category` |
+| `v` | `coronary_artery_disease`, `prior_stroke_tia`, `peripheral_arterial_disease`, `prior_myocardial_infarction` |
+| `h` | `atrial_fibrillation`, `prior_hf`, `prior_hhf_count`, `days_since_previous_hhf`, `non_hf_hospital_count`, `emergency_visit_count`, `loop_diuretic_use` |
+| `f` | `frailty`, `non_hf_hospital_count`, `emergency_visit_count` |
+| `w_msk` | `osteoarthritis`, `chronic_back_pain`, `orthopedic_visit`, `joint_imaging`, `physical_therapy` |
+| `w_care` | `vaccination`, `preventive_visit`, `screening`, `routine_lab_order_count`, `minor_diagnosis_count` |
+
 ## Shared-Test Design
 
 Schema v2 generates one shared test population of `test_n: 100000` and
