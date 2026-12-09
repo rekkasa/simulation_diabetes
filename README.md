@@ -11,13 +11,13 @@ through the observed variables' dependency structure.
 
 | Latent variable | Linked variables |
 | --- | --- |
-| `g` | `bmi`, `sbp`, `hba1c`, `uacr_category`, `prior_glucose_class_count`, `baseline_insulin_use` |
-| `r` | `egfr`, `uacr_category` |
-| `v` | `coronary_artery_disease`, `prior_stroke_tia`, `peripheral_arterial_disease`, `prior_myocardial_infarction` |
-| `h` | `atrial_fibrillation`, `prior_hf`, `prior_hhf_count`, `days_since_previous_hhf`, `non_hf_hospital_count`, `emergency_visit_count`, `loop_diuretic_use` |
-| `f` | `frailty`, `non_hf_hospital_count`, `emergency_visit_count` |
-| `w_msk` | `osteoarthritis`, `chronic_back_pain`, `orthopedic_visit`, `joint_imaging`, `physical_therapy` |
-| `w_care` | `vaccination`, `preventive_visit`, `screening`, `routine_lab_order_count`, `minor_diagnosis_count` |
+| Cardiometabolic liability (`g`) | Body mass index (`bmi`), systolic blood pressure (`sbp`), glycated hemoglobin (`hba1c`), urine albumin-to-creatinine ratio category (`uacr_category`), number of prior glucose-lowering drug classes (`prior_glucose_class_count`), baseline insulin use (`baseline_insulin_use`) |
+| Renal liability (`r`) | Estimated glomerular filtration rate (`egfr`), urine albumin-to-creatinine ratio category (`uacr_category`) |
+| Vascular liability (`v`) | Coronary artery disease (`coronary_artery_disease`), prior stroke or transient ischemic attack (`prior_stroke_tia`), peripheral arterial disease (`peripheral_arterial_disease`), prior myocardial infarction (`prior_myocardial_infarction`) |
+| Heart-failure liability (`h`) | Atrial fibrillation (`atrial_fibrillation`), prior heart failure (`prior_hf`), number of prior heart-failure hospitalizations (`prior_hhf_count`), days since previous heart-failure hospitalization (`days_since_previous_hhf`), non-heart-failure hospitalizations (`non_hf_hospital_count`), emergency-department visits (`emergency_visit_count`), loop-diuretic use (`loop_diuretic_use`) |
+| Frailty and utilization liability (`f`) | Frailty (`frailty`), non-heart-failure hospitalizations (`non_hf_hospital_count`), emergency-department visits (`emergency_visit_count`) |
+| Musculoskeletal liability (`w_msk`) | Osteoarthritis (`osteoarthritis`), chronic back pain (`chronic_back_pain`), orthopedic visit (`orthopedic_visit`), joint imaging (`joint_imaging`), physical therapy (`physical_therapy`) |
+| Routine-care liability (`w_care`) | Vaccination (`vaccination`), preventive visit (`preventive_visit`), screening (`screening`), routine laboratory-order count (`routine_lab_order_count`), minor-diagnosis count (`minor_diagnosis_count`) |
 
 ## Shared-Test Design
 
